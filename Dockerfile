@@ -9,6 +9,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && pip install --upgrade pip \
     && pip install -r requirements.txt \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
-COPY app.py .
+COPY multi_domain_analysis_app.py .
 EXPOSE 8501
 CMD ["streamlit", "run", "multi_domain_analysis_app.py", "--server.address=0.0.0.0"]

@@ -1,0 +1,60 @@
+# Enterprise AutoML and Data Diagnostics Studio
+
+Streamlit application for autonomous dataset profiling, preprocessing, model tournaments, explainability, MLOps, and report generation.
+
+## Features
+
+- CSV, Excel, Parquet, ZIP, and Kaggle dataset ingestion
+- Automatic type and target detection
+- Manual target, feature, imputation, date, and cardinality controls
+- Data profiles, readiness scores, drift checks, and train/test previews
+- Duplicate removal and IQR outlier handling
+- Randomized and grid hyperparameter tuning
+- XGBoost, LightGBM, Random Forest, Gradient Boosting, and baseline models
+- Permutation importance, SHAP, PDP, interaction, and fairness reports
+- Classification probabilities and regression confidence intervals
+- HTML, PDF, CSV, JSON, and reproducibility ZIP exports
+- Persistent SQLite experiment and model registry
+- Docker, Docker Compose, Streamlit, and Azure Container Apps deployment
+
+## Run locally
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+streamlit run multi_domain_analysis_app.py
+```
+
+Open `http://localhost:8501`.
+
+To load data from MySQL, set `DB_HOST`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, and
+`DB_PORT` in `.env`, then choose **MySQL database** in the app, connect, and
+select a table. Keep `.env` private; it is excluded from Git and Docker build
+contexts. For Docker Compose, the same `.env` values are passed to the container.
+
+## Test
+
+```bash
+pytest -q tests/test_analysis_utils.py
+python -m py_compile \
+  multi_domain_analysis_app.py \
+  data_loader.py \
+  data_quality_utils.py \
+  advanced_modeling_utils.py \
+  explainability_utils.py \
+  mlops_utils.py \
+  model_utils.py \
+  usability_utils.py
+```
+
+## Docker
+
+```bash
+docker compose up --build
+```
+
+The application is available at `http://localhost:8501`. Container health is exposed at `/_stcore/health`.
+
+See [DEPLOYMENT.md](DEPLOYMENT.md) for Streamlit Cloud and Azure Container Apps instructions.

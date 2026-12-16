@@ -29,15 +29,19 @@ streamlit run multi_domain_analysis_app.py
 
 Open `http://localhost:8501`.
 
-To load data from MySQL, set `DB_HOST`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, and
-`DB_PORT` in `.env`, then choose **MySQL database** in the app, connect, and
-select a table. Keep `.env` private; it is excluded from Git and Docker build
-contexts. For Docker Compose, the same `.env` values are passed to the container.
+To load data from MySQL, set `DB_HOST`, `DB_USER`, `DB_PASSWORD`, and `DB_PORT`
+in `.env`. `DB_NAME` is optional: leave it blank to browse accessible
+non-system databases on that server. Choose **MySQL**, connect, select a
+database, list its tables, and load a table preview. The MySQL account only sees
+databases and tables it has permission to access; ask your database
+administrator to grant the required permissions. Keep `.env` private; it is
+excluded from Git and Docker build contexts. For Docker Compose, the same `.env`
+values are passed to the container.
 
 ## Test
 
 ```bash
-pytest -q tests/test_analysis_utils.py
+pytest -q tests/test_analysis_utils.py tests/test_mysql_data.py
 python -m py_compile \
   multi_domain_analysis_app.py \
   data_loader.py \

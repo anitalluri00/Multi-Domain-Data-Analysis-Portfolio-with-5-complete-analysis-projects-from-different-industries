@@ -37,7 +37,12 @@ import streamlit as st
 from dotenv import load_dotenv
 
 from data_loader import extract_datetime_features, read_uploaded_files
-from mysql_data import get_mysql_config, list_mysql_tables, load_mysql_table
+from mysql_data import (
+    get_mysql_config,
+    list_mysql_databases,
+    list_mysql_tables,
+    load_mysql_table,
+)
 from model_utils import (
     build_html_report,
     build_pdf_report,
@@ -82,8 +87,8 @@ load_dotenv()
 
 st.set_page_config(
     layout="wide",
-    page_title="Enterprise AutoML & Data Diagnostics Studio",
-    page_icon="⚡",
+    page_title="AutoML & diagnostics studio",
+    page_icon=":material/insights:",
 )
 
 if "dataset_sessions" not in st.session_state:
@@ -263,7 +268,8 @@ def build_preprocessing_pipeline(
 
 
 def run_autonomous_eda_and_models(name, root_path):
-    st.header(f"Dataset Pipeline: {name}")
+    st.header(name)
+    st.caption("Review data quality, explore features, and train a model.")
     try:
         csvs = list_csvs_in_dir(root_path)
     except Exception as exc:
@@ -431,7 +437,7 @@ def run_autonomous_eda_and_models(name, root_path):
     text_cols = [c for c in text_cols if c not in drop_cols and c != target_col]
 
     # Overview KPI Metrics
-    st.subheader("System Health & Dimensions")
+    st.subheader("Dataset overview")
     m1, m2, m3, m4, m5 = st.columns(5)
     m1.metric("Rows", f"{len(df):,}")
     m2.metric("Total Features", f"{df.shape[1]}")
@@ -446,13 +452,13 @@ def run_autonomous_eda_and_models(name, root_path):
 
     t1, t2, t3, t4, t5, t6, t7 = st.tabs(
         [
-            "🩺 Data Quality & Audit",
-            "📊 Feature Distributions",
-            "🧬 Decomposition (PCA)",
-            "⚔️ AutoML Tournament & CV",
-            "🎮 Live Inference Playground",
-            "📈 Explainability & Reports",
-            "🗃️ MLOps & Registry",
+            "Quality",
+            "Explore",
+            "PCA",
+            "Train",
+            "Predict",
+            "Explain",
+            "Registry",
         ]
     )
 
@@ -1400,24 +1406,22 @@ def run_autonomous_eda_and_models(name, root_path):
 
 # ----------------- INGESTION SELECTION ----------------- #
 
-st.title("⚡ Enterprise AutoML & Diagnostics Studio")
+st.title("AutoML & diagnostics studio")
+st.caption("Profile datasets, validate quality, and build production-ready machine learning models.")
 
 if st.session_state["dataset_sessions"]:
     with st.sidebar:
-        st.subheader("Loaded datasets")
+        st.subheader("Recent datasets")
         dataset_names = list(st.session_state["dataset_sessions"].keys())
         for dataset_name in dataset_names[-5:]:
             st.caption(dataset_name)
 
-mode = st.radio(
-    "Data Source Mode",
-    [
-        "Kaggle Repositories (Auto-Managed)",
-        "Upload Local Archive",
-        "MySQL database",
-    ],
-    horizontal=True,
-)
+with st.container(border=True):
+    mode = st.radio(
+        "Choose a data source",
+        ["Kaggle", "Upload files", "MySQL"],
+        horizontal=True,
+    )
 
 predefined = {
     "Credit Card Fraud Detection": "mlg-ulb/creditcardfraud",
@@ -1428,7 +1432,7 @@ predefined = {
     "Image Characteristics Dataset": "grassknoted/multidomain-image-characteristics-dataset",
 }
 
-if mode == "Kaggle Repositories (Auto-Managed)":
+if mode == "Kaggle":
     choice = st.selectbox("Select Domain Repository", list(predefined.keys()))
     ds_key = predefined[choice]
 
@@ -1442,7 +1446,7 @@ if mode == "Kaggle Repositories (Auto-Managed)":
     else:
         st.error("Automated repository resolution failed. Switch to local file upload.")
 
-elif mode == "Upload Local Archive":
+elif mode == "Upload files":
     uploaded = st.file_uploader(
         "Upload CSV, Excel, Parquet, or ZIP Archive",
         type=["zip", "csv", "xlsx", "parquet"],
@@ -1474,63 +1478,113 @@ elif mode == "Upload Local Archive":
                 })
                 run_autonomous_eda_and_models(names, tmpdir)
 else:
-    st.subheader("Load a MySQL table")
+    st.subheader("Browse MySQL databases")
     try:
         mysql_config = get_mysql_config()
     except ValueError as exc:
         st.error(friendly_error("MySQL configuration", exc))
-        st.info("Copy `.env.example` to `.env`, then set your database name and password.")
+        st.info("Set `DB_HOST`, `DB_USER`, and `DB_PASSWORD` in `.env`. `DB_NAME` is optional.")
     else:
         config_signature = (
             mysql_config["host"],
             mysql_config["user"],
-            mysql_config["database"],
             mysql_config["port"],
         )
         if st.session_state.get("mysql_config_signature") != config_signature:
             st.session_state["mysql_config_signature"] = config_signature
+            st.session_state["mysql_databases"] = []
             st.session_state["mysql_tables"] = []
+            st.session_state["mysql_tables_loaded"] = False
             st.session_state.pop("mysql_preview", None)
+            st.session_state.pop("mysql_connected_signature", None)
 
-        st.caption(
-            f"Database: `{mysql_config['database']}` on `{mysql_config['host']}:{mysql_config['port']}`"
-        )
-        if st.button("Connect and list tables", type="primary"):
+        st.caption(f"MySQL server: `{mysql_config['host']}:{mysql_config['port']}`")
+        if st.button("Connect and list databases", type="primary"):
             try:
-                st.session_state["mysql_tables"] = list_mysql_tables(mysql_config)
-                st.session_state.pop("mysql_preview", None)
-            except Exception as exc:
+                st.session_state["mysql_databases"] = list_mysql_databases(mysql_config)
+                st.session_state["mysql_connected_signature"] = config_signature
                 st.session_state["mysql_tables"] = []
+                st.session_state["mysql_tables_loaded"] = False
+                st.session_state.pop("mysql_preview", None)
+                if st.session_state["mysql_databases"]:
+                    st.success(
+                        f"Connected. Found {len(st.session_state['mysql_databases'])} accessible databases."
+                    )
+            except Exception as exc:
+                st.session_state["mysql_databases"] = []
+                st.session_state["mysql_tables"] = []
+                st.session_state["mysql_tables_loaded"] = False
+                st.session_state.pop("mysql_connected_signature", None)
+                st.session_state.pop("mysql_preview", None)
                 st.error(friendly_error("MySQL connection", exc))
 
-        mysql_tables = st.session_state.get("mysql_tables", [])
-        if mysql_tables:
-            selected_table = st.selectbox("Database table", mysql_tables)
-            if st.button("Load table preview"):
-                try:
-                    table_df = load_mysql_table(mysql_config, selected_table)
-                    st.session_state["mysql_preview"] = {
-                        "table": selected_table,
-                        "data": table_df,
-                    }
-                except Exception as exc:
-                    st.session_state.pop("mysql_preview", None)
-                    st.error(friendly_error("MySQL table load", exc))
+        mysql_databases = st.session_state.get("mysql_databases", [])
+        if mysql_databases:
+            selected_database = st.selectbox("Database", mysql_databases)
+            if st.session_state.get("mysql_tables_database") != selected_database:
+                st.session_state["mysql_tables_database"] = selected_database
+                st.session_state["mysql_tables"] = []
+                st.session_state["mysql_tables_loaded"] = False
+                st.session_state.pop("mysql_preview", None)
 
-            preview = st.session_state.get("mysql_preview")
-            if preview and preview["table"] == selected_table:
-                table_df = preview["data"]
-                st.caption(
-                    f"Loaded {len(table_df):,} rows and {table_df.shape[1]} columns."
-                )
-                st.dataframe(table_df.head(20), hide_index=True)
-                if st.button("Run analysis", type="primary"):
-                    temp_dir = tempfile.mkdtemp()
-                    table_path = os.path.join(temp_dir, "mysql_table.csv")
-                    table_df.to_csv(table_path, index=False)
-                    run_autonomous_eda_and_models(
-                        f"MySQL: {mysql_config['database']}.{selected_table}",
-                        temp_dir,
+            if st.button("List tables"):
+                st.session_state.pop("mysql_preview", None)
+                try:
+                    database_config = {**mysql_config, "database": selected_database}
+                    st.session_state["mysql_tables"] = list_mysql_tables(database_config)
+                    st.session_state["mysql_tables_loaded"] = True
+                except Exception as exc:
+                    st.session_state["mysql_tables"] = []
+                    st.session_state["mysql_tables_loaded"] = False
+                    st.session_state.pop("mysql_preview", None)
+                    st.error(friendly_error("MySQL table listing", exc))
+
+            mysql_tables = st.session_state.get("mysql_tables", [])
+            if mysql_tables:
+                selected_table = st.selectbox("Table", mysql_tables)
+                if st.button("Load table preview"):
+                    try:
+                        database_config = {
+                            **mysql_config,
+                            "database": selected_database,
+                        }
+                        table_df = load_mysql_table(database_config, selected_table)
+                        st.session_state["mysql_preview"] = {
+                            "database": selected_database,
+                            "table": selected_table,
+                            "data": table_df,
+                        }
+                    except Exception as exc:
+                        st.session_state.pop("mysql_preview", None)
+                        st.error(friendly_error("MySQL table load", exc))
+
+                preview = st.session_state.get("mysql_preview")
+                if (
+                    preview
+                    and preview["database"] == selected_database
+                    and preview["table"] == selected_table
+                ):
+                    table_df = preview["data"]
+                    st.caption(
+                        f"Loaded {len(table_df):,} rows and {table_df.shape[1]} columns."
                     )
-        elif "mysql_config_signature" in st.session_state:
-            st.info("No tables are loaded. Connect to the database to list its tables.")
+                    st.dataframe(table_df.head(20), hide_index=True)
+                    if st.button("Run analysis", type="primary"):
+                        temp_dir = tempfile.mkdtemp()
+                        table_path = os.path.join(temp_dir, "mysql_table.csv")
+                        table_df.to_csv(table_path, index=False)
+                        run_autonomous_eda_and_models(
+                            f"MySQL: {selected_database}.{selected_table}",
+                            temp_dir,
+                        )
+            elif st.session_state.get("mysql_tables_loaded"):
+                st.info("No base tables are visible in this database.")
+            else:
+                st.info("Choose a database and select List tables to continue.")
+        elif st.session_state.get("mysql_connected_signature") == config_signature:
+            st.info(
+                "Connected, but no non-system databases are visible to this account. "
+                "Ask your MySQL administrator to grant access to the databases you need."
+            )
+        else:
+            st.info("Connect to MySQL to list databases visible to this account.")

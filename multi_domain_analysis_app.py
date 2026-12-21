@@ -29,12 +29,15 @@ from sklearn.metrics import (
 from sklearn.inspection import permutation_importance
 from sklearn.model_selection import RandomizedSearchCV
 from sklearn.model_selection import GridSearchCV
-from sklearn.model_selection import KFold, StratifiedKFold, cross_val_score, train_test_split
+from sklearn.model_selection import KFold, StratifiedKFold, cross_val_score
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import LabelEncoder, OneHotEncoder, StandardScaler
+from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.preprocessing import FunctionTransformer, LabelEncoder, OneHotEncoder, StandardScaler
 from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 import streamlit as st
 from dotenv import load_dotenv
+
+load_dotenv()
 
 from data_loader import extract_datetime_features, read_uploaded_files
 from mysql_data import (
@@ -53,6 +56,7 @@ from model_utils import (
     plot_residuals,
 )
 from mlops_utils import (
+    DB_PATH,
     build_feature_schema,
     init_experiment_store,
     list_experiments,
@@ -62,12 +66,81 @@ from mlops_utils import (
     save_experiment,
     validate_inference_payload,
 )
-from explainability_utils import (
-    build_feature_interactions,
-    build_individual_explanation,
-    build_partial_dependence,
-    calculate_fairness,
-)
+
+try:
+    explainability_utils = importlib.import_module("explainability_utils")
+except ModuleNotFoundError:
+    def build_feature_interactions(model, X, y, feature_a, feature_b):
+        working = X.copy()
+        working = working.select_dtypes(include=[np.number]).dropna()
+        if feature_a not in working or feature_b not in working:
+            raise ValueError("Interaction features must be numeric.")
+
+        first = working[feature_a]
+        second = working[feature_b]
+        high_a = first.quantile(0.75)
+        low_a = first.quantile(0.25)
+        high_b = second.quantile(0.75)
+        low_b = second.quantile(0.25)
+
+        scenarios = pd.DataFrame({feature_a: [low_a, low_a, high_a, high_a],
+                                  feature_b: [low_b, high_b, low_b, high_b]})
+        for column in X.columns:
+            if column not in scenarios:
+                scenarios[column] = X[column].dropna().iloc[0]
+        scenarios = scenarios[X.columns]
+
+        predictions = np.asarray(model.predict(scenarios))
+        if predictions.ndim > 1:
+            predictions = predictions[:, -1]
+        return float(predictions[3] - predictions[1] - predictions[2] + predictions[0])
+
+    def build_individual_explanation(model, X, row_index):
+        row = X.iloc[[row_index]]
+        prediction = model.predict(row)
+        value = np.asarray(prediction).reshape(-1)[0]
+
+        explanation_rows = []
+        baseline = X.dropna().mean(numeric_only=True)
+        for column in X.columns:
+            if pd.api.types.is_numeric_dtype(X[column]):
+                contribution = float(row[column].iloc[0] - baseline.get(column, 0))
+            else:
+                contribution = 0.0
+            explanation_rows.append({"Feature": column, "Value": row[column].iloc[0],
+                                     "Deviation from mean": contribution})
+        return value, pd.DataFrame(explanation_rows)
+
+    def build_partial_dependence(model, X, feature):
+        working = X.copy()
+        values = np.linspace(working[feature].quantile(0.05),
+                              working[feature].quantile(0.95), 30)
+        responses = []
+        for value in values:
+            scenario = working.copy()
+            scenario[feature] = value
+            predicted = np.asarray(model.predict(scenario))
+            if predicted.ndim > 1:
+                predicted = predicted.mean(axis=1)
+            responses.append(float(np.mean(predicted)))
+        return pd.DataFrame({"Feature value": values, "Average response": responses})
+
+    def calculate_fairness(y_true, y_pred, sensitive_values):
+        frame = pd.DataFrame({"actual": y_true, "predicted": y_pred,
+                              "group": np.asarray(sensitive_values)})
+        rows = []
+        for group, group_frame in frame.groupby("group", dropna=False):
+            positive_rate = float((group_frame["predicted"] == 1).mean())
+            accuracy = float((group_frame["actual"] == group_frame["predicted"]).mean())
+            rows.append({"Group": str(group), "Positive prediction rate": positive_rate,
+                         "Accuracy": accuracy, "Count": len(group_frame)})
+        return pd.DataFrame(rows)
+else:
+    build_feature_interactions = explainability_utils.build_feature_interactions
+    build_individual_explanation = explainability_utils.build_individual_explanation
+    build_partial_dependence = explainability_utils.build_partial_dependence
+    calculate_fairness = explainability_utils.calculate_fairness
+
 from usability_utils import filter_dataset, friendly_error, register_session_dataset
 from data_quality_utils import (
     calculate_drift,
@@ -81,9 +154,8 @@ from advanced_modeling_utils import (
     build_conformal_interval,
     class_distribution_report,
     naive_forecast,
+    split_model_data,
 )
-
-load_dotenv()
 
 st.set_page_config(
     layout="wide",
@@ -188,6 +260,9 @@ def autonomous_type_inference(df):
 
 
 def autonomous_target_detection(df, drop_cols):
+    if df.empty or len(df.columns) == 0:
+        return None
+
     priority_keywords = [
         "target",
         "label",
@@ -215,6 +290,8 @@ def autonomous_target_detection(df, drop_cols):
 def build_preprocessing_pipeline(
     num_cols,
     cat_cols,
+    text_cols=None,
+    outlier_method="Keep",
     numeric_imputation="median",
     categorical_imputation="missing",
     numeric_constant=0.0,
@@ -226,15 +303,14 @@ def build_preprocessing_pipeline(
             if numeric_imputation == "constant"
             else SimpleImputer(strategy=numeric_imputation)
         )
+        numeric_steps = [("imputer", numeric_imputer)]
+        if outlier_method == "Cap":
+            numeric_steps.append(("outlier_capper", IQRCapper()))
+        numeric_steps.append(("scaler", StandardScaler()))
         transformers.append(
             (
                 "num",
-                Pipeline(
-                    [
-                        ("imputer", numeric_imputer),
-                        ("scaler", StandardScaler()),
-                    ]
-                ),
+                Pipeline(numeric_steps),
                 num_cols,
             )
         )
@@ -261,7 +337,57 @@ def build_preprocessing_pipeline(
                 cat_cols,
             )
         )
-    return ColumnTransformer(transformers=transformers, remainder="drop")
+    if text_cols:
+        transformers.append(
+            (
+                "text",
+                Pipeline(
+                    [
+                        (
+                            "flatten",
+                            FunctionTransformer(_flatten_text_column, validate=False),
+                        ),
+                        (
+                            "tfidf",
+                            TfidfVectorizer(
+                                max_features=25,
+                                stop_words="english",
+                            ),
+                        ),
+                    ]
+                ),
+                text_cols,
+            )
+        )
+    return ColumnTransformer(
+        transformers=transformers,
+        remainder="drop",
+        sparse_threshold=0.0,
+    )
+
+
+class IQRCapper(BaseEstimator, TransformerMixin):
+    def fit(self, X, y=None):
+        values = np.asarray(X, dtype=float)
+        first_quartile = np.quantile(values, 0.25, axis=0)
+        third_quartile = np.quantile(values, 0.75, axis=0)
+        spread = third_quartile - first_quartile
+        self.lower_bounds_ = first_quartile - 1.5 * spread
+        self.upper_bounds_ = third_quartile + 1.5 * spread
+        return self
+
+    def transform(self, X):
+        values = np.asarray(X, dtype=float)
+        return np.clip(values, self.lower_bounds_, self.upper_bounds_)
+
+
+def _flatten_text_column(values):
+    return (
+        pd.Series(np.asarray(values).reshape(-1))
+        .fillna("")
+        .astype(str)
+        .to_numpy()
+    )
 
 
 # ----------------- MAIN EDA & EXECUTION ENGINE ----------------- #
@@ -299,8 +425,16 @@ def run_autonomous_eda_and_models(name, root_path):
         index=0,
         key=f"partition_{name}",
     )
-    with st.spinner("Streaming & downcasting dataset..."):
-        df = load_and_downcast_csv(chosen_csv)
+    try:
+        with st.spinner("Streaming & downcasting dataset..."):
+            df = load_and_downcast_csv(chosen_csv)
+    except Exception as exc:
+        st.error(friendly_error("Dataset loading", exc))
+        return
+    if df.empty or len(df.columns) == 0:
+        st.error("The selected CSV contains no tabular rows to analyze.")
+        return
+
     register_session_dataset(f"{name}::{os.path.basename(chosen_csv)}", df, st.session_state)
 
     st.subheader("Dataset search")
@@ -317,11 +451,12 @@ def run_autonomous_eda_and_models(name, root_path):
             key=f"dataset_search_{name}",
             placeholder="Search any value",
         )
+    max_preview_rows = min(500, len(df))
     preview_rows = st.slider(
         "Preview rows",
-        10,
-        min(500, len(df)),
-        50,
+        1,
+        max_preview_rows,
+        min(50, max_preview_rows),
         key=f"preview_rows_{name}",
     )
     preview_df = filter_dataset(
@@ -335,6 +470,9 @@ def run_autonomous_eda_and_models(name, root_path):
 
     num_cols, cat_cols, text_cols, drop_cols = autonomous_type_inference(df)
     detected_target = autonomous_target_detection(df, drop_cols)
+    if detected_target is None:
+        st.error("A target column could not be detected because the dataset has no columns.")
+        return
 
     with st.expander("Configure target, features, and preprocessing", expanded=False):
         target_col = st.selectbox(
@@ -374,6 +512,11 @@ def run_autonomous_eda_and_models(name, root_path):
                 default="Keep",
                 key=f"outlier_method_{name}",
             ) or "Keep"
+            if outlier_method == "Remove":
+                st.caption(
+                    "Row removal is applied to the displayed dataset only. "
+                    "Model evaluation keeps original rows to avoid filtering the full dataset before splitting."
+                )
         test_size = st.slider(
             "Test split proportion",
             0.10,
@@ -424,6 +567,7 @@ def run_autonomous_eda_and_models(name, root_path):
             f"Removed {before_duplicate_count - len(df):,} duplicate rows."
         )
 
+    modeling_df = df.copy()
     if outlier_method != "Keep":
         df = treat_outliers(
             df,
@@ -545,7 +689,7 @@ def run_autonomous_eda_and_models(name, root_path):
         c1, c2 = st.columns(2)
         with c1:
             duplicate_rows = df.duplicated().sum()
-            st.write(f"**Duplicate Rows:** `{duplicate_rows}` ({duplicate_rows/len(df)*100:.2f}%)")
+            st.write(f"**Duplicate Rows:** `{duplicate_rows}` ({duplicate_rows/max(len(df), 1)*100:.2f}%)")
             zero_var_cols = [c for c in df.select_dtypes(include=[np.number]).columns if df[c].std() == 0]
             st.write(f"**Zero-Variance Attributes (Constants):** `{zero_var_cols if zero_var_cols else 'None'}`")
             st.write(f"**Suppressed ID Columns:** `{drop_cols if drop_cols else 'None'}`")
@@ -645,22 +789,14 @@ def run_autonomous_eda_and_models(name, root_path):
         )
         st.caption(f"Task Topology: **{'Classification' if is_classification else 'Regression'}**")
 
-        feature_cols = [c for c in df.columns if c not in drop_cols and c != target_col]
-        X = df[feature_cols].copy()
-        y = df[target_col].copy()
-
-        # TF-IDF handling for text
-        if text_cols:
-            primary_text = text_cols[0]
-            vectorizer = TfidfVectorizer(max_features=25, stop_words="english")
-            text_matrix = vectorizer.fit_transform(X[primary_text].fillna("").astype(str))
-            text_features = pd.DataFrame(
-                text_matrix.toarray(),
-                columns=[f"tfidf_{w}" for w in vectorizer.get_feature_names_out()],
-                index=X.index,
-            )
-            X = pd.concat([X.drop(columns=text_cols), text_features], axis=1)
-            num_cols.extend(text_features.columns.tolist())
+        model_text_cols = text_cols[:1]
+        ignored_text_cols = set(text_cols[1:])
+        feature_cols = [
+            c for c in modeling_df.columns
+            if c not in drop_cols and c != target_col and c not in ignored_text_cols
+        ]
+        X = modeling_df[feature_cols].copy()
+        y = modeling_df[target_col].copy()
 
         valid_mask = y.notna()
         X = X.loc[valid_mask]
@@ -676,9 +812,44 @@ def run_autonomous_eda_and_models(name, root_path):
             X = X.loc[valid_y]
             y = y[valid_y]
 
+        model_splits = None
+        split_error = None
+        try:
+            model_splits = split_model_data(
+                X,
+                y,
+                test_size=test_size,
+                calibration_size=0.2,
+                classification=is_classification,
+            )
+        except ValueError as exc:
+            split_error = str(exc)
+        if model_splits is not None:
+            (
+                X_train,
+                y_train,
+                X_calibration,
+                y_calibration,
+                X_test,
+                y_test,
+            ) = model_splits
+            minimum_class_count = (
+                int(pd.Series(y_train).value_counts().min())
+                if is_classification
+                else None
+            )
+            st.caption(
+                f"Model split: {len(X_train):,} training, "
+                f"{len(X_calibration):,} calibration, {len(X_test):,} test rows."
+            )
+        else:
+            minimum_class_count = None
+
         preprocessor = build_preprocessing_pipeline(
             num_cols,
             cat_cols,
+            text_cols=model_text_cols,
+            outlier_method=outlier_method,
             numeric_imputation=numeric_imputation,
             categorical_imputation=categorical_imputation,
             numeric_constant=numeric_constant,
@@ -778,6 +949,43 @@ def run_autonomous_eda_and_models(name, root_path):
             st.session_state["cancel_tournament"] = False
 
         if run_tournament:
+            for key in (
+                "leaderboard",
+                "fitted_pipelines",
+                "features_spec",
+                "training_features",
+                "training_target",
+                "test_features",
+                "test_target",
+                "modeling_features",
+                "modeling_target",
+                "feature_schema",
+                "calibration_target",
+                "calibration_predictions",
+                "best_parameters",
+                "latest_experiment_id",
+            ):
+                st.session_state.pop(key, None)
+
+        if run_tournament and split_error:
+            st.error(f"Cannot create train/calibration/test partitions: {split_error}")
+        elif (
+            run_tournament
+            and is_classification
+            and minimum_class_count is not None
+            and minimum_class_count < fold_count
+        ):
+            st.error(
+                f"The least frequent class has {minimum_class_count} training rows, "
+                f"but {fold_count} cross-validation folds were selected. "
+                "Reduce the fold count or use a dataset with more examples per class."
+            )
+        elif run_tournament and len(X_train) < fold_count:
+            st.error(
+                f"The training partition has {len(X_train)} rows, fewer than the "
+                f"{fold_count} cross-validation folds selected."
+            )
+        elif run_tournament:
             st.session_state["cancel_tournament"] = False
             leaderboard = []
             fitted_pipelines = {}
@@ -832,30 +1040,53 @@ def run_autonomous_eda_and_models(name, root_path):
                                     random_state=42,
                                     n_jobs=-1,
                                 )
-                            search.fit(X, y)
+                            search.fit(X_train, y_train)
                             pipe = search.best_estimator_
-                            scores = search.cv_results_[f"mean_test_score"]
+                            best_index = search.best_index_
+                            scores = np.asarray([
+                                search.cv_results_[f"split{fold}_test_score"][best_index]
+                                for fold in range(cv.get_n_splits())
+                            ])
                             st.session_state.setdefault("best_parameters", {})[m_name] = search.best_params_
                         else:
-                            scores = cross_val_score(pipe, X, y, cv=cv, scoring=scoring_metric, n_jobs=-1)
-                            pipe.fit(X, y)
+                            scores = cross_val_score(
+                                pipe,
+                                X_train,
+                                y_train,
+                                cv=cv,
+                                scoring=scoring_metric,
+                                n_jobs=-1,
+                            )
+                            pipe.fit(X_train, y_train)
                     else:
                         scores = cross_val_score(
                             pipe,
-                            X,
-                            y,
+                            X_train,
+                            y_train,
                             cv=cv,
                             scoring=scoring_metric,
                             n_jobs=-1,
                         )
-                        pipe.fit(X, y)
+                        pipe.fit(X_train, y_train)
                     fitted_pipelines[m_name] = pipe
+                    test_predictions = pipe.predict(X_test)
+                    test_score = (
+                        f1_score(
+                            y_test,
+                            test_predictions,
+                            average="weighted",
+                            zero_division=0,
+                        )
+                        if is_classification
+                        else r2_score(y_test, test_predictions)
+                    )
 
                     leaderboard.append(
                         {
                             "Model": m_name,
                             f"CV Mean ({scoring_metric})": round(float(np.mean(scores)), 4),
                             "Score Variance (Std)": round(float(np.std(scores)), 4),
+                            f"Test ({scoring_metric})": round(float(test_score), 4),
                         }
                     )
                 except Exception as e:
@@ -870,15 +1101,48 @@ def run_autonomous_eda_and_models(name, root_path):
 
                 progress_bar.progress((idx + 1) / total_steps)
 
-            lb_df = pd.DataFrame(leaderboard).sort_values(
-                by=f"CV Mean ({scoring_metric})", ascending=False
-            )
+            lb_df = pd.DataFrame(leaderboard)
+            if fitted_pipelines:
+                successful_rows = lb_df[lb_df["Model"].isin(fitted_pipelines)]
+                failed_rows = lb_df[~lb_df["Model"].isin(fitted_pipelines)]
+                lb_df = pd.concat(
+                    [
+                        successful_rows.sort_values(
+                            by=f"CV Mean ({scoring_metric})",
+                            ascending=False,
+                        ),
+                        failed_rows,
+                    ],
+                    ignore_index=True,
+                )
+            else:
+                lb_df = lb_df.sort_values(
+                    by=f"CV Mean ({scoring_metric})",
+                    ascending=False,
+                )
             st.session_state["leaderboard"] = lb_df
             st.session_state["fitted_pipelines"] = fitted_pipelines
-            st.session_state["features_spec"] = X.iloc[0:1]
-            st.session_state["training_features"] = X
-            st.session_state["training_target"] = y
-            st.session_state["feature_schema"] = build_feature_schema(X)
+            st.session_state["features_spec"] = X_train.iloc[0:1]
+            st.session_state["training_features"] = X_train
+            st.session_state["training_target"] = y_train
+            st.session_state["test_features"] = X_test
+            st.session_state["test_target"] = y_test
+            st.session_state["modeling_features"] = X
+            st.session_state["modeling_target"] = y
+            st.session_state["feature_schema"] = build_feature_schema(
+                X_train,
+                text_columns=model_text_cols,
+            )
+            best_model_name = next(
+                (name for name in lb_df["Model"] if name in fitted_pipelines),
+                None,
+            )
+            if best_model_name is not None:
+                calibration_pipeline = fitted_pipelines[best_model_name]
+                st.session_state["calibration_target"] = y_calibration
+                st.session_state["calibration_predictions"] = (
+                    calibration_pipeline.predict(X_calibration)
+                )
             st.session_state["task_type"] = "Classification" if is_classification else "Regression"
             st.session_state["preprocessing_config"] = {
                 "target_column": target_col,
@@ -890,20 +1154,25 @@ def run_autonomous_eda_and_models(name, root_path):
                 "date_features": date_cols,
                 "numeric_features": num_cols,
                 "categorical_features": cat_cols,
-                "text_features": text_cols,
+                "text_features": model_text_cols,
                 "fold_count": fold_count,
                 "search_strategy": tune_option,
                 "scoring_metric": scoring_metric,
+                "test_size": test_size,
+                "calibration_size": 0.2,
+                "random_state": 42,
             }
 
             experiment_metadata = {
                 "target": target_col,
                 "feature_count": int(X.shape[1]),
-                "row_count": int(X.shape[0]),
+                "row_count": int(X_train.shape[0]),
+                "calibration_rows": int(X_calibration.shape[0]),
+                "test_rows": int(X_test.shape[0]),
                 "best_parameters": st.session_state.get("best_parameters", {}),
             }
             experiment_id = save_experiment(
-                "experiments.db",
+                DB_PATH,
                 {
                     "dataset_name": name,
                     "target_column": target_col,
@@ -917,7 +1186,10 @@ def run_autonomous_eda_and_models(name, root_path):
             )
             st.session_state["latest_experiment_id"] = experiment_id
 
-        if "leaderboard" in st.session_state:
+        if (
+            "leaderboard" in st.session_state
+            and st.session_state.get("fitted_pipelines")
+        ):
             st.subheader("Tournament Leaderboard")
             st.dataframe(st.session_state["leaderboard"])
 
@@ -937,7 +1209,7 @@ def run_autonomous_eda_and_models(name, root_path):
 
             if st.button("Register best model"):
                 model_id, model_version = register_model(
-                    "experiments.db",
+                    DB_PATH,
                     st.session_state["latest_experiment_id"],
                     best_model_name,
                     best_pipe,
@@ -951,11 +1223,13 @@ def run_autonomous_eda_and_models(name, root_path):
                     }),
                 )
                 st.success(f"Registered {best_model_name} as version {model_version} (ID {model_id}).")
+        elif "leaderboard" in st.session_state:
+            st.warning("No candidate model trained successfully. Review the errors in the tournament results.")
 
     # TAB 5: Dynamic Inference Engine
     with t5:
         st.subheader("Real-Time Prediction Interface")
-        if "fitted_pipelines" not in st.session_state:
+        if not st.session_state.get("fitted_pipelines"):
             st.info("Run the Tournament in Tab 4 first to enable interactive inference.")
         else:
             best_model_name = st.session_state["leaderboard"].iloc[0]["Model"]
@@ -1019,16 +1293,22 @@ def run_autonomous_eda_and_models(name, root_path):
                             )
                     else:
                         st.success(f"**Predicted Continuous Value:** `{prediction:.4f}`")
-                        if "training_features" in st.session_state:
+                        if (
+                            "calibration_target" in st.session_state
+                            and "calibration_predictions" in st.session_state
+                        ):
+                            calibration_target = np.asarray(
+                                st.session_state["calibration_target"]
+                            )
+                            calibration_predictions = np.asarray(
+                                st.session_state["calibration_predictions"]
+                            )
                             residual_std = float(np.std(
-                                np.asarray(st.session_state["training_target"])
-                                - pipe.predict(st.session_state["training_features"])
+                                calibration_target - calibration_predictions
                             ))
-                            calibration_pred = pipe.predict(st.session_state["training_features"])
                             conformal_low, conformal_high = build_conformal_interval(
-                                st.session_state["training_target"],
-                                st.session_state["training_target"],
-                                calibration_pred,
+                                calibration_target,
+                                calibration_predictions,
                                 prediction,
                                 coverage=0.90,
                             )
@@ -1045,19 +1325,21 @@ def run_autonomous_eda_and_models(name, root_path):
 
     with t6:
         st.subheader("Explainability & export")
-        if "fitted_pipelines" not in st.session_state:
+        if not st.session_state.get("fitted_pipelines"):
             st.info("Run the tournament before generating explainability or reports.")
         else:
             best_model_name = st.session_state["leaderboard"].iloc[0]["Model"]
             best_pipe = st.session_state["fitted_pipelines"][best_model_name]
             X_train = st.session_state["training_features"]
             y_train = st.session_state["training_target"]
+            X_evaluation = st.session_state["test_features"]
+            y_evaluation = st.session_state["test_target"]
 
             try:
                 result = permutation_importance(
                     best_pipe,
-                    X_train,
-                    y_train,
+                    X_evaluation,
+                    y_evaluation,
                     n_repeats=5,
                     random_state=42,
                     n_jobs=-1,
@@ -1072,14 +1354,18 @@ def run_autonomous_eda_and_models(name, root_path):
                 st.caption(f"Permutation importance unavailable: {exc}")
 
             try:
-                predictions = best_pipe.predict(X_train)
+                predictions = best_pipe.predict(X_evaluation)
                 if is_classification:
-                    fig = plot_confusion_matrix(y_train, predictions, st.session_state["target_classes"])
+                    fig = plot_confusion_matrix(
+                        y_evaluation,
+                        predictions,
+                        st.session_state["target_classes"],
+                    )
                     st.pyplot(fig)
                     plt.close(fig)
                     if hasattr(best_pipe, "predict_proba") and len(st.session_state["target_classes"]) == 2:
-                        probabilities = best_pipe.predict_proba(X_train)[:, 1]
-                        binary_y = np.asarray(y_train)
+                        probabilities = best_pipe.predict_proba(X_evaluation)[:, 1]
+                        binary_y = np.asarray(y_evaluation)
                         if binary_y.min() == 0:
                             from sklearn.metrics import PrecisionRecallDisplay, RocCurveDisplay
                             roc_col, pr_col = st.columns(2)
@@ -1096,7 +1382,7 @@ def run_autonomous_eda_and_models(name, root_path):
                                 st.pyplot(pr_fig)
                                 plt.close(pr_fig)
                 else:
-                    fig = plot_residuals(y_train, predictions)
+                    fig = plot_residuals(y_evaluation, predictions)
                     st.pyplot(fig)
                     plt.close(fig)
             except Exception as exc:
@@ -1127,8 +1413,8 @@ def run_autonomous_eda_and_models(name, root_path):
                         comparison_pipe = st.session_state["fitted_pipelines"][model_name]
                         result = permutation_importance(
                             comparison_pipe,
-                            X_train,
-                            y_train,
+                            X_evaluation,
+                            y_evaluation,
                             n_repeats=3,
                             random_state=42,
                             n_jobs=-1,
@@ -1223,9 +1509,16 @@ def run_autonomous_eda_and_models(name, root_path):
                         key=f"sensitive_{name}",
                     )
                     try:
-                        predictions = best_pipe.predict(X_train)
-                        sensitive_values = df.loc[X_train.index, sensitive_column].values
-                        fairness = calculate_fairness(y_train, predictions, sensitive_values)
+                        predictions = best_pipe.predict(X_evaluation)
+                        sensitive_values = modeling_df.loc[
+                            X_evaluation.index,
+                            sensitive_column,
+                        ].values
+                        fairness = calculate_fairness(
+                            y_evaluation,
+                            predictions,
+                            sensitive_values,
+                        )
                         st.dataframe(fairness, hide_index=True)
                     except Exception as exc:
                         st.caption(f"Fairness audit unavailable: {exc}")
@@ -1272,12 +1565,12 @@ def run_autonomous_eda_and_models(name, root_path):
                 mime="application/pdf",
             )
 
-            processed_df = st.session_state["training_features"].copy()
-            processed_df[target_col] = st.session_state["training_target"]
+            modeling_export_df = st.session_state["modeling_features"].copy()
+            modeling_export_df[target_col] = st.session_state["modeling_target"]
             st.download_button(
-                "Download processed dataset (.csv)",
-                data=processed_df.to_csv(index=False).encode("utf-8"),
-                file_name="processed_dataset.csv",
+                "Download modeling dataset (.csv)",
+                data=modeling_export_df.to_csv(index=False).encode("utf-8"),
+                file_name="modeling_dataset.csv",
                 mime="text/csv",
             )
 
@@ -1295,7 +1588,7 @@ def run_autonomous_eda_and_models(name, root_path):
 
             package_bytes = build_reproducibility_package(
                 f"{name} analysis report",
-                processed_df,
+                modeling_export_df,
                 build_profile(df),
                 st.session_state["leaderboard"],
                 st.session_state["preprocessing_config"],
@@ -1316,7 +1609,7 @@ def run_autonomous_eda_and_models(name, root_path):
 
     with t7:
         st.subheader("Persistent experiment history")
-        experiments = list_experiments("experiments.db")
+        experiments = list_experiments(DB_PATH)
         if experiments:
             experiment_rows = []
             for experiment in experiments:
@@ -1357,7 +1650,7 @@ def run_autonomous_eda_and_models(name, root_path):
             st.info("Run an experiment tournament to create persistent history.")
 
         st.subheader("Model registry")
-        registered = list_registered_models("experiments.db")
+        registered = list_registered_models(DB_PATH)
         if registered:
             st.dataframe(pd.DataFrame(registered), hide_index=True)
             model_options = {
@@ -1366,7 +1659,7 @@ def run_autonomous_eda_and_models(name, root_path):
             }
             selected_label = st.selectbox("Registered model", list(model_options))
             selected_id = model_options[selected_label]
-            loaded = load_registered_model("experiments.db", selected_id)
+            loaded = load_registered_model(DB_PATH, selected_id)
             if loaded:
                 loaded_pipeline, metadata_json = loaded
                 metadata = json.loads(metadata_json)
@@ -1385,13 +1678,20 @@ def run_autonomous_eda_and_models(name, root_path):
                     file_name=f"registered_model_{selected_id}.joblib",
                     mime="application/octet-stream",
                 )
-                if st.button("Retrain selected model"):
+                can_retrain = (
+                    "training_features" in st.session_state
+                    and not st.session_state["training_features"].empty
+                    and "training_target" in st.session_state
+                    and "latest_experiment_id" in st.session_state
+                    and bool(st.session_state.get("fitted_pipelines"))
+                )
+                if st.button("Retrain selected model", disabled=not can_retrain):
                     loaded_pipeline.fit(
                         st.session_state["training_features"],
                         st.session_state["training_target"],
                     )
                     retrained_id, retrained_version = register_model(
-                        "experiments.db",
+                        DB_PATH,
                         st.session_state["latest_experiment_id"],
                         metadata["target"] + "_" + metadata.get("task", "model"),
                         loaded_pipeline,
@@ -1400,6 +1700,8 @@ def run_autonomous_eda_and_models(name, root_path):
                     st.success(
                         f"Retraining registered as version {retrained_version} (ID {retrained_id})."
                     )
+                if not can_retrain:
+                    st.caption("Run a training tournament in this session before retraining a registered model.")
         else:
             st.info("Register the tournament winner to populate the model registry.")
 

@@ -1,5 +1,6 @@
 import io
 import joblib
+import os
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -7,7 +8,7 @@ from pathlib import Path
 import pandas as pd
 
 
-DB_PATH = Path("experiments.db")
+DB_PATH = Path(os.environ.get("EXPERIMENT_DB_PATH", "experiments.db"))
 
 
 def init_experiment_store(db_path=None):
@@ -131,11 +132,14 @@ def load_registered_model(db_path, model_id):
     return joblib.load(io.BytesIO(row[0])), row[1]
 
 
-def build_feature_schema(feature_frame):
+def build_feature_schema(feature_frame, text_columns=None):
     schema = {}
+    text_columns = set(text_columns or [])
     for column in feature_frame.columns:
         series = feature_frame[column]
-        if pd.api.types.is_numeric_dtype(series):
+        if column in text_columns:
+            schema[column] = {"type": "text"}
+        elif pd.api.types.is_numeric_dtype(series):
             clean = pd.to_numeric(series, errors="coerce").dropna()
             schema[column] = {
                 "type": "numeric",
@@ -167,7 +171,7 @@ def validate_inference_payload(payload, feature_schema):
                 errors.append(f"{column} is below training minimum {rules['minimum']}")
             if rules["maximum"] is not None and numeric > rules["maximum"]:
                 errors.append(f"{column} is above training maximum {rules['maximum']}")
-        elif rules["allowed"]:
+        elif rules["type"] == "categorical" and rules["allowed"]:
             if str(value) not in rules["allowed"]:
                 errors.append(f"{column} is outside the known training categories")
     return errors

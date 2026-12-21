@@ -1,6 +1,9 @@
-# Enterprise AutoML and Data Diagnostics Studio
+# AutoML and data diagnostics studio
 
-Streamlit application for autonomous dataset profiling, preprocessing, model tournaments, explainability, MLOps, and report generation.
+This repository is one reusable Streamlit studio for dataset profiling,
+preprocessing, model evaluation, explainability, and experiment tracking. It is
+not a bundle of five pre-authored industry case studies: the included Kaggle
+datasets are examples that users can analyze interactively.
 
 ## Features
 
@@ -12,9 +15,9 @@ Streamlit application for autonomous dataset profiling, preprocessing, model tou
 - Randomized and grid hyperparameter tuning
 - XGBoost, LightGBM, Random Forest, Gradient Boosting, and baseline models
 - Permutation importance, SHAP, PDP, interaction, and fairness reports
-- Classification probabilities and regression confidence intervals
+- Cross-validation and held-out test metrics, with calibration-set regression intervals
 - HTML, PDF, CSV, JSON, and reproducibility ZIP exports
-- Persistent SQLite experiment and model registry
+- SQLite experiment and model registry (persistent in Docker Compose through a named volume)
 - Docker, Docker Compose, Streamlit, and Azure Container Apps deployment
 
 ## Run locally
@@ -38,10 +41,15 @@ administrator to grant the required permissions. Keep `.env` private; it is
 excluded from Git and Docker build contexts. For Docker Compose, the same `.env`
 values are passed to the container.
 
+Local runs store experiment history in `experiments.db` by default. Set
+`EXPERIMENT_DB_PATH` to choose another location. Docker Compose stores the
+database in its `experiment_data` named volume; `docker compose down -v`
+deletes that volume and its history.
+
 ## Test
 
 ```bash
-pytest -q tests/test_analysis_utils.py tests/test_mysql_data.py
+pytest -q tests
 python -m py_compile \
   multi_domain_analysis_app.py \
   data_loader.py \

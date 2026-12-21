@@ -12,7 +12,11 @@ from model_utils import (
     build_reproducibility_package,
     calculate_readiness,
 )
-from multi_domain_analysis_app import autonomous_target_detection, autonomous_type_inference
+from multi_domain_analysis_app import (
+    autonomous_target_detection,
+    autonomous_type_inference,
+    build_preprocessing_pipeline,
+)
 from mlops_utils import (
     build_feature_schema,
     init_experiment_store,
@@ -41,6 +45,7 @@ from advanced_modeling_utils import (
     build_conformal_interval,
     class_distribution_report,
     naive_forecast,
+    split_model_data,
 )
 
 
@@ -80,6 +85,10 @@ def test_autonomous_target_detection_prefers_target_keyword():
     })
     target = autonomous_target_detection(df, ["customer_id"])
     assert target == "target"
+
+
+def test_autonomous_target_detection_handles_empty_data():
+    assert autonomous_target_detection(pd.DataFrame(), []) is None
 
 
 def test_autonomous_type_inference():
@@ -151,6 +160,86 @@ def test_feature_schema_and_inference_validation(tmp_path):
     errors = validate_inference_payload({"age": 100, "segment": "unknown"}, schema)
     assert any("above training maximum" in error for error in errors)
     assert any("outside" in error for error in errors)
+
+
+def test_text_feature_schema_accepts_unseen_text():
+    schema = build_feature_schema(
+        pd.DataFrame({"review": ["great service", "fast delivery"]}),
+        text_columns=["review"],
+    )
+
+    assert schema["review"] == {"type": "text"}
+    assert validate_inference_payload({"review": "a new review"}, schema) == []
+
+
+def test_model_data_splits_are_disjoint_and_stratified():
+    features = pd.DataFrame({"value": range(100)})
+    target = pd.Series([0, 1] * 50)
+
+    train_x, train_y, calibration_x, calibration_y, test_x, test_y = split_model_data(
+        features,
+        target,
+        classification=True,
+    )
+
+    assert set(train_x.index).isdisjoint(calibration_x.index)
+    assert set(train_x.index).isdisjoint(test_x.index)
+    assert set(calibration_x.index).isdisjoint(test_x.index)
+    assert train_y.value_counts(normalize=True).to_dict() == target.value_counts(normalize=True).to_dict()
+    assert set(calibration_y.unique()) == set(test_y.unique()) == {0, 1}
+
+
+def test_tfidf_pipeline_does_not_learn_from_test_text():
+    training = pd.DataFrame({
+        "review": [
+            "service was nice",
+            "delivery was fast",
+            "food tasted good",
+            "staff were helpful",
+        ],
+    })
+    test = pd.DataFrame({"review": ["zebraonly novelword"]})
+    preprocessor = build_preprocessing_pipeline(
+        [],
+        [],
+        text_cols=["review"],
+    )
+
+    preprocessor.fit(training)
+    vocabulary = preprocessor.named_transformers_["text"].named_steps["tfidf"].vocabulary_
+
+    assert "zebraonly" not in vocabulary
+    assert preprocessor.transform(test).shape == (1, len(vocabulary))
+
+
+def test_text_preprocessor_runs_inside_cross_validation():
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.model_selection import StratifiedKFold, cross_val_score
+    from sklearn.pipeline import Pipeline
+
+    features = pd.DataFrame({
+        "review": [
+            "service was nice",
+            "delivery was fast",
+            "food tasted good",
+            "staff were helpful",
+        ] * 6,
+    })
+    target = [0, 1, 0, 1] * 6
+    pipeline = Pipeline([
+        ("preprocessor", build_preprocessing_pipeline([], [], text_cols=["review"])),
+        ("model", LogisticRegression(max_iter=200)),
+    ])
+
+    scores = cross_val_score(
+        pipeline,
+        features,
+        target,
+        cv=StratifiedKFold(n_splits=3, shuffle=True, random_state=42),
+    )
+
+    assert len(scores) == 3
+    assert all(pd.notna(scores))
 
 
 def test_persistent_experiment_and_model_registry(tmp_path):
@@ -230,6 +319,13 @@ def test_fairness_audit_has_group_gaps():
     assert set(report["Group"]) == {"A", "B"}
     assert "Accuracy" in report.columns
     assert "Selection rate" in report.columns
+
+
+def test_class_distribution_shares_sum_to_one():
+    report = class_distribution_report([0, 0, 0, 1, 1, 1, 1, 1])
+
+    assert report["Share"].sum() == 1
+    assert report["Share"].tolist() == [3 / 8, 5 / 8]
 
 
 def test_pdf_report_and_reproducibility_package():
@@ -356,7 +452,6 @@ def test_probability_threshold_and_conformal_interval():
     predictions = apply_probability_threshold(probabilities, threshold=0.5)
 
     low, high = build_conformal_interval(
-        [10, 12, 14],
         [10, 11, 15],
         [10, 12, 14],
         13,

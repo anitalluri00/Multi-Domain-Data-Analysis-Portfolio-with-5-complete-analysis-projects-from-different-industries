@@ -1,5 +1,5 @@
 import pandas as pd
-import pytest
+import pytest  # type: ignore
 
 import mysql_data
 

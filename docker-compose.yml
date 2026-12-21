@@ -9,6 +9,9 @@ services:
       DB_PASSWORD: ${DB_PASSWORD:-}
       DB_NAME: ${DB_NAME:-}
       DB_PORT: ${DB_PORT:-3306}
+      EXPERIMENT_DB_PATH: /app/data/experiments.db
+    volumes:
+      - experiment_data:/app/data
     restart: unless-stopped
     healthcheck:
       test:
@@ -22,3 +25,6 @@ services:
       timeout: 5s
       retries: 3
       start_period: 20s
+
+volumes:
+  experiment_data:

@@ -14,4 +14,4 @@ jobs:
           python-version: "3.10"
           cache: pip
       - run: pip install -r requirements.txt
-      - run: pytest -q tests/test_analysis_utils.py
+      - run: pytest -q tests

@@ -25,6 +25,11 @@ docker compose down
 
 The container health endpoint is `/_stcore/health`. Kaggle credentials should be stored in environment variables or Streamlit secrets, never in the repository.
 
+Docker Compose keeps SQLite experiment history in the `experiment_data` named
+volume. Set `EXPERIMENT_DB_PATH` to a persistent mounted path when deploying
+outside Compose; a container's writable filesystem is not durable across
+replacements. For multiple replicas, use a shared database rather than SQLite.
+
 ## Streamlit Community Cloud
 
 1. Push the repository to GitHub.
@@ -67,4 +72,7 @@ az containerapp secret set \
   --secrets kaggle-username=<username> kaggle-key=<key>
 ```
 
-For production MLOps, use managed storage and an external database. Configure persistent storage only if it is required, and ensure the application has an Azure-managed identity.
+For production MLOps, use managed storage and an external database, or mount
+persistent Azure Files storage and set `EXPERIMENT_DB_PATH` to that mount.
+Configure secrets in Container Apps rather than `Dockerfile` or source code,
+and ensure the application has an Azure-managed identity.

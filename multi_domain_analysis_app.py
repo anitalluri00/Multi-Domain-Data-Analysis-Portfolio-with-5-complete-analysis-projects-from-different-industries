@@ -1,10 +1,15 @@
 import io
+import hashlib
 import importlib
+import logging
+import mimetypes
 import os
-import tempfile
 import json
+import tempfile
+from pathlib import Path
 
 import joblib
+from cycler import cycler
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -36,16 +41,38 @@ from sklearn.preprocessing import FunctionTransformer, LabelEncoder, OneHotEncod
 from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 import streamlit as st
 from dotenv import load_dotenv
+from dataset_io import (
+    DatasetProfile,
+    DatasetValidationError,
+    MAX_FILE_BYTES,
+    MAX_IMPORT_ROWS,
+    SUPPORTED_DATASET_SUFFIXES,
+    profile_dataset_file,
+)
 
 load_dotenv()
+logger = logging.getLogger(__name__)
 
-from data_loader import extract_datetime_features, read_uploaded_files
+MAX_UPLOAD_BYTES = MAX_FILE_BYTES
+MAX_UPLOAD_ROWS = MAX_IMPORT_ROWS
+
+from data_loader import extract_datetime_features
 from mysql_data import (
     get_mysql_config,
-    list_mysql_databases,
-    list_mysql_tables,
-    load_mysql_table,
+    list_dataset_imports,
+    list_prebuilt_dataset_tables,
+    list_uploaded_datasets,
+    load_prebuilt_dataset,
+    load_uploaded_dataset,
+    load_mysql_registered_model,
+    list_mysql_experiments,
+    list_mysql_registered_models,
+    register_mysql_model,
+    save_mysql_experiment,
+    store_uploaded_dataset_file,
+    MySQLStorageError,
 )
+from prebuilt_datasets import PREBUILT_DATASETS
 from model_utils import (
     build_html_report,
     build_pdf_report,
@@ -56,14 +83,7 @@ from model_utils import (
     plot_residuals,
 )
 from mlops_utils import (
-    DB_PATH,
     build_feature_schema,
-    init_experiment_store,
-    list_experiments,
-    list_registered_models,
-    load_registered_model,
-    register_model,
-    save_experiment,
     validate_inference_payload,
 )
 
@@ -163,62 +183,203 @@ st.set_page_config(
     page_icon=":material/insights:",
 )
 
+def get_active_theme_type():
+    theme_context = getattr(st.context, "theme", None)
+    return getattr(theme_context, "type", "light")
+
+
+def get_private_mysql_config():
+    environment = dict(os.environ)
+    required_keys = ("DB_HOST", "DB_USER", "DB_PASSWORD", "DB_NAME")
+    if all(environment.get(key) for key in required_keys):
+        return get_mysql_config(environment, require_database=True)
+
+    try:
+        secrets = dict(st.secrets)
+    except FileNotFoundError:
+        secrets = {}
+    settings = dict(secrets)
+    settings.update({key: value for key, value in environment.items() if value})
+    return get_mysql_config(settings, require_database=True)
+
+
+def get_private_upload_mysql_config():
+    environment = dict(os.environ)
+    try:
+        secrets = dict(st.secrets)
+    except FileNotFoundError:
+        secrets = {}
+    settings = dict(secrets)
+    settings.update({key: value for key, value in environment.items() if value})
+
+    upload_settings = dict(settings)
+    upload_settings["DB_NAME"] = settings.get("UPLOAD_DB_NAME", "")
+    upload_settings["DB_USER"] = settings.get("UPLOAD_DB_USER", "")
+    upload_settings["DB_PASSWORD"] = settings.get("UPLOAD_DB_PASSWORD", "")
+    config = get_mysql_config(upload_settings, require_database=True)
+    if config["database"] == settings.get("DB_NAME", "").strip():
+        raise ValueError("Set UPLOAD_DB_NAME to a separate database from DB_NAME.")
+    return config
+
+
+def get_import_notification_settings():
+    try:
+        secrets = dict(st.secrets)
+    except FileNotFoundError:
+        secrets = {}
+    keys = (
+        "IMPORT_ALERT_WEBHOOK_URL",
+        "IMPORT_SMTP_HOST",
+        "IMPORT_SMTP_PORT",
+        "IMPORT_SMTP_FROM",
+        "IMPORT_SMTP_USER",
+        "IMPORT_SMTP_PASSWORD",
+        "IMPORT_ALERT_EMAILS",
+    )
+    return {key: secrets[key] for key in keys if secrets.get(key)}
+
+
+def get_authenticated_owner_id(user):
+    subject = getattr(user, "sub", None)
+    issuer = getattr(user, "iss", None)
+    if not subject or not issuer:
+        raise ValueError("The configured identity provider must supply issuer and subject claims.")
+    return hashlib.sha256(f"{issuer}\0{subject}".encode("utf-8")).hexdigest()
+
+
+def _stage_uploaded_file(uploaded_file) -> tuple[Path, str, int]:
+    suffix = Path(uploaded_file.name).suffix.casefold()
+    if suffix not in SUPPORTED_DATASET_SUFFIXES:
+        raise ValueError("Choose a CSV, XLSX, or Parquet file.")
+    if uploaded_file.size > MAX_UPLOAD_BYTES:
+        raise ValueError("Files must be 500 MB or smaller.")
+
+    digest = hashlib.sha256()
+    staged_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix="dataset-upload-",
+            suffix=suffix,
+            delete=False,
+        ) as staged_file:
+            staged_path = Path(staged_file.name)
+            uploaded_file.seek(0)
+            size = 0
+            while True:
+                chunk = uploaded_file.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > MAX_UPLOAD_BYTES:
+                    raise ValueError("Files must be 500 MB or smaller.")
+                digest.update(chunk)
+                staged_file.write(chunk)
+        uploaded_file.seek(0)
+        return staged_path, digest.hexdigest(), size
+    except Exception:
+        if staged_path is not None:
+            staged_path.unlink(missing_ok=True)
+        uploaded_file.seek(0)
+        raise
+
+
+def _hash_uploaded_file(uploaded_file) -> str:
+    digest = hashlib.sha256()
+    uploaded_file.seek(0)
+    while True:
+        chunk = uploaded_file.read(1024 * 1024)
+        if not chunk:
+            break
+        digest.update(chunk)
+    uploaded_file.seek(0)
+    return digest.hexdigest()
+
+
+def _discard_pending_upload() -> None:
+    pending = st.session_state.pop("pending_dataset_upload", None)
+    if pending and pending.get("path"):
+        Path(pending["path"]).unlink(missing_ok=True)
+
+
+def _is_import_admin(user) -> bool:
+    if not getattr(user, "is_logged_in", False):
+        return False
+    if getattr(user, "email_verified", None) is not True:
+        return False
+    try:
+        secret_admin_emails = st.secrets.get("IMPORT_ADMIN_EMAILS", "")
+    except FileNotFoundError:
+        secret_admin_emails = ""
+    configured_admin_emails = os.environ.get(
+        "IMPORT_ADMIN_EMAILS",
+        str(secret_admin_emails),
+    )
+    admin_emails = {
+        email.strip().casefold()
+        for email in configured_admin_emails.split(",")
+        if email.strip()
+    }
+    email = getattr(user, "email", "")
+    return bool(
+        admin_emails
+        and isinstance(email, str)
+        and email
+        and email.casefold() in admin_emails
+    )
+
+
+def _render_import_history() -> None:
+    user = getattr(st, "user", None)
+    if not _is_import_admin(user):
+        return
+    st.subheader("Dataset import history")
+    try:
+        imports = list_dataset_imports(get_private_mysql_config())
+    except (ImportError, MySQLStorageError, ValueError):
+        logger.exception("Could not load import history for the authorized admin")
+        st.error("Import history is temporarily unavailable.")
+        return
+    if not imports:
+        st.info("No dataset imports have been recorded.")
+        return
+    history = pd.DataFrame(imports)
+    st.dataframe(
+        history,
+        column_config={
+            "error_message": st.column_config.TextColumn("Error details", width="large"),
+        },
+        hide_index=True,
+    )
+
+
+if get_active_theme_type() == "dark":
+    chart_colors = ["#60A5FA", "#34D399", "#F472B6", "#A78BFA", "#F87171", "#FBBF24"]
+    chart_background = "#111827"
+    chart_foreground = "#E5E7EB"
+    chart_grid = "#374151"
+else:
+    chart_colors = ["#2563EB", "#059669", "#DB2777", "#7C3AED", "#DC2626", "#D97706"]
+    chart_background = "#FFFFFF"
+    chart_foreground = "#1F2937"
+    chart_grid = "#E5E7EB"
+
+plt.rcParams.update(
+    {
+        "axes.prop_cycle": cycler(color=chart_colors),
+        "axes.facecolor": chart_background,
+        "axes.edgecolor": chart_grid,
+        "axes.labelcolor": chart_foreground,
+        "figure.facecolor": chart_background,
+        "grid.color": chart_grid,
+        "savefig.facecolor": chart_background,
+        "text.color": chart_foreground,
+        "xtick.color": chart_foreground,
+        "ytick.color": chart_foreground,
+    }
+)
+
 if "dataset_sessions" not in st.session_state:
     st.session_state["dataset_sessions"] = {}
-
-init_experiment_store()
-
-# ----------------- CACHED REPOSITORY ACCESS ----------------- #
-
-{
-  "name": "read_file",
-  "arguments": {
-    "filepath": "src/main.py"
-  }
-}
-@st.cache_data
-def try_kagglehub_download(dataset_key):
-    try:
-        import kagglehub
-
-        return kagglehub.dataset_download(dataset_key)
-    except Exception:
-        return None
-
-
-@st.cache_data
-def try_kaggle_api_download(dataset_key):
-    try:
-        from kaggle.api.kaggle_api_extended import KaggleApi
-
-        api = KaggleApi()
-        api.authenticate()
-        tmpdir = tempfile.mkdtemp()
-        api.dataset_download_files(dataset_key, path=tmpdir, unzip=True)
-        return tmpdir
-    except Exception:
-        return None
-
-
-@st.cache_data
-def list_csvs_in_dir(path):
-    csvs = []
-    for root, _, files in os.walk(path):
-        for f in files:
-            if f.lower().endswith(".csv"):
-                csvs.append(os.path.join(root, f))
-    return sorted(csvs)
-
-
-@st.cache_data
-def load_and_downcast_csv(path, max_rows=100000):
-    df = pd.read_csv(path, nrows=max_rows)
-    for col in df.select_dtypes(include=["float64"]).columns:
-        df[col] = pd.to_numeric(df[col], downcast="float")
-    for col in df.select_dtypes(include=["int64"]).columns:
-        df[col] = pd.to_numeric(df[col], downcast="integer")
-    return df
-
 
 # ----------------- AUTONOMOUS INFERENCE & AUDITING ----------------- #
 
@@ -393,49 +554,16 @@ def _flatten_text_column(values):
 # ----------------- MAIN EDA & EXECUTION ENGINE ----------------- #
 
 
-def run_autonomous_eda_and_models(name, root_path):
+def run_autonomous_eda_and_models(name, dataframe):
     st.header(name)
     st.caption("Review data quality, explore features, and train a model.")
-    try:
-        csvs = list_csvs_in_dir(root_path)
-    except Exception as exc:
-        st.error(friendly_error("Dataset discovery", exc))
-        st.info("Check folder access or upload a direct CSV, Excel, or Parquet file.")
-        return
-    if not csvs:
-        st.error("No valid CSV data found in source.")
-        return
+    df = dataframe.copy()
 
-    csv_search = st.text_input(
-        "Search partitions",
-        placeholder="Type a filename or folder name",
-        key=f"partition_search_{name}",
-    )
-    matching_csvs = [
-        path for path in csvs
-        if not csv_search or csv_search.lower() in path.lower()
-    ]
-    if not matching_csvs:
-        st.warning("No partitions match that search.")
-        return
-
-    chosen_csv = st.selectbox(
-        "Partition / CSV selector",
-        matching_csvs,
-        index=0,
-        key=f"partition_{name}",
-    )
-    try:
-        with st.spinner("Streaming & downcasting dataset..."):
-            df = load_and_downcast_csv(chosen_csv)
-    except Exception as exc:
-        st.error(friendly_error("Dataset loading", exc))
-        return
     if df.empty or len(df.columns) == 0:
-        st.error("The selected CSV contains no tabular rows to analyze.")
+        st.error("The selected dataset contains no tabular rows to analyze.")
         return
 
-    register_session_dataset(f"{name}::{os.path.basename(chosen_csv)}", df, st.session_state)
+    register_session_dataset(name, df, st.session_state)
 
     st.subheader("Dataset search")
     search_col, search_text_col = st.columns([1, 2])
@@ -935,11 +1063,9 @@ def run_autonomous_eda_and_models(name, root_path):
             run_tournament = st.button(
                 "Run tournament",
                 type="primary",
-                icon=":material/play_arrow:",
             )
             cancel_tournament = st.button(
                 "Cancel",
-                icon=":material/cancel:",
             )
 
         if cancel_tournament:
@@ -1171,20 +1297,26 @@ def run_autonomous_eda_and_models(name, root_path):
                 "test_rows": int(X_test.shape[0]),
                 "best_parameters": st.session_state.get("best_parameters", {}),
             }
-            experiment_id = save_experiment(
-                DB_PATH,
-                {
-                    "dataset_name": name,
-                    "target_column": target_col,
-                    "task_type": st.session_state["task_type"],
-                    "folds": fold_count,
-                    "search_strategy": tune_option,
-                    "scoring_metric": scoring_metric,
-                    "leaderboard_json": lb_df.to_json(orient="records"),
-                    "metadata_json": json.dumps(experiment_metadata),
-                },
-            )
-            st.session_state["latest_experiment_id"] = experiment_id
+            try:
+                experiment_id = save_mysql_experiment(
+                    get_private_mysql_config(),
+                    {
+                        "dataset_name": name,
+                        "target_column": target_col,
+                        "task_type": st.session_state["task_type"],
+                        "folds": fold_count,
+                        "search_strategy": tune_option,
+                        "scoring_metric": scoring_metric,
+                        "leaderboard_json": lb_df.to_json(orient="records"),
+                        "metadata_json": json.dumps(experiment_metadata),
+                    },
+                )
+            except (ImportError, RuntimeError, ValueError):
+                logger.exception("Could not save experiment history to MySQL")
+                st.session_state.pop("latest_experiment_id", None)
+                st.error("The analysis completed, but its experiment history could not be saved.")
+            else:
+                st.session_state["latest_experiment_id"] = experiment_id
 
         if (
             "leaderboard" in st.session_state
@@ -1207,22 +1339,33 @@ def run_autonomous_eda_and_models(name, root_path):
                 mime="application/octet-stream",
             )
 
-            if st.button("Register best model"):
-                model_id, model_version = register_model(
-                    DB_PATH,
-                    st.session_state["latest_experiment_id"],
-                    best_model_name,
-                    best_pipe,
-                    json.dumps({
-                        "dataset": name,
-                        "target": target_col,
-                        "task": st.session_state["task_type"],
-                        "metric": scoring_metric,
-                        "folds": fold_count,
-                        "feature_schema": st.session_state["feature_schema"],
-                    }),
-                )
-                st.success(f"Registered {best_model_name} as version {model_version} (ID {model_id}).")
+            if st.button(
+                "Register best model",
+                disabled="latest_experiment_id" not in st.session_state,
+            ):
+                try:
+                    model_id, model_version = register_mysql_model(
+                        get_private_mysql_config(),
+                        st.session_state["latest_experiment_id"],
+                        best_model_name,
+                        best_pipe,
+                        json.dumps({
+                            "dataset": name,
+                            "target": target_col,
+                            "task": st.session_state["task_type"],
+                            "metric": scoring_metric,
+                            "folds": fold_count,
+                            "feature_schema": st.session_state["feature_schema"],
+                        }),
+                    )
+                except (ImportError, RuntimeError, ValueError):
+                    logger.exception("Could not register model in MySQL")
+                    st.error("The model could not be registered in MySQL.")
+                else:
+                    st.success(
+                        f"Registered {best_model_name} as version {model_version} "
+                        f"(ID {model_id})."
+                    )
         elif "leaderboard" in st.session_state:
             st.warning("No candidate model trained successfully. Review the errors in the tournament results.")
 
@@ -1609,7 +1752,16 @@ def run_autonomous_eda_and_models(name, root_path):
 
     with t7:
         st.subheader("Persistent experiment history")
-        experiments = list_experiments(DB_PATH)
+        try:
+            history_config = get_private_mysql_config()
+            experiments = list_mysql_experiments(history_config)
+            registered = list_mysql_registered_models(history_config)
+        except (ImportError, RuntimeError, ValueError):
+            logger.exception("Could not load MySQL experiment history and model registry")
+            experiments = None
+            registered = None
+            st.error("Experiment history and registered models are temporarily unavailable.")
+
         if experiments:
             experiment_rows = []
             for experiment in experiments:
@@ -1646,11 +1798,10 @@ def run_autonomous_eda_and_models(name, root_path):
                             "Best score": leaderboard[0].get(score_key) if score_key else None,
                         })
                 st.dataframe(pd.DataFrame(comparison_rows), hide_index=True)
-        else:
+        elif experiments is not None:
             st.info("Run an experiment tournament to create persistent history.")
 
         st.subheader("Model registry")
-        registered = list_registered_models(DB_PATH)
         if registered:
             st.dataframe(pd.DataFrame(registered), hide_index=True)
             model_options = {
@@ -1659,7 +1810,12 @@ def run_autonomous_eda_and_models(name, root_path):
             }
             selected_label = st.selectbox("Registered model", list(model_options))
             selected_id = model_options[selected_label]
-            loaded = load_registered_model(DB_PATH, selected_id)
+            try:
+                loaded = load_mysql_registered_model(history_config, selected_id)
+            except (ImportError, RuntimeError, ValueError):
+                logger.exception("Could not load registered model %s", selected_id)
+                loaded = None
+                st.error("The selected model could not be loaded from MySQL.")
             if loaded:
                 loaded_pipeline, metadata_json = loaded
                 metadata = json.loads(metadata_json)
@@ -1690,26 +1846,158 @@ def run_autonomous_eda_and_models(name, root_path):
                         st.session_state["training_features"],
                         st.session_state["training_target"],
                     )
-                    retrained_id, retrained_version = register_model(
-                        DB_PATH,
-                        st.session_state["latest_experiment_id"],
-                        metadata["target"] + "_" + metadata.get("task", "model"),
-                        loaded_pipeline,
-                        json.dumps({**metadata, "retrained": True}),
-                    )
-                    st.success(
-                        f"Retraining registered as version {retrained_version} (ID {retrained_id})."
-                    )
+                    try:
+                        retrained_id, retrained_version = register_mysql_model(
+                            history_config,
+                            st.session_state["latest_experiment_id"],
+                            metadata["target"] + "_" + metadata.get("task", "model"),
+                            loaded_pipeline,
+                            json.dumps({**metadata, "retrained": True}),
+                        )
+                    except (ImportError, RuntimeError, ValueError):
+                        logger.exception("Could not register the retrained model in MySQL")
+                        st.error("The retrained model could not be registered in MySQL.")
+                    else:
+                        st.success(
+                            f"Retraining registered as version {retrained_version} "
+                            f"(ID {retrained_id})."
+                        )
                 if not can_retrain:
                     st.caption("Run a training tournament in this session before retraining a registered model.")
-        else:
+        elif registered is not None:
             st.info("Register the tournament winner to populate the model registry.")
 
 
 # ----------------- INGESTION SELECTION ----------------- #
 
-st.title("AutoML & diagnostics studio")
-st.caption("Profile datasets, validate quality, and build production-ready machine learning models.")
+BACKGROUND_THEMES = {
+    "default": {
+        "image": "https://images.unsplash.com/photo-1451187580459-43490279c0fa?auto=format&fit=crop&w=1800&q=82",
+        "accent": "#4F46E5",
+        "accent_dark": "#3730A3",
+        "tint": "79, 70, 229",
+        "overlay": "rgba(248, 250, 252, 0.82)",
+    },
+    "Finance": {
+        "image": "https://images.unsplash.com/photo-1554224155-6726b3ff858f?auto=format&fit=crop&w=1800&q=82",
+        "accent": "#0F766E",
+        "accent_dark": "#115E59",
+        "tint": "15, 118, 110",
+        "overlay": "rgba(240, 253, 250, 0.82)",
+    },
+    "Text and NLP": {
+        "image": "https://images.unsplash.com/photo-1455390582262-044cdead277a?auto=format&fit=crop&w=1800&q=82",
+        "accent": "#7C3AED",
+        "accent_dark": "#5B21B6",
+        "tint": "124, 58, 237",
+        "overlay": "rgba(250, 245, 255, 0.84)",
+    },
+    "Environment": {
+        "image": "https://images.unsplash.com/photo-1469474968028-56623f02e42e?auto=format&fit=crop&w=1800&q=82",
+        "accent": "#15803D",
+        "accent_dark": "#166534",
+        "tint": "21, 128, 61",
+        "overlay": "rgba(240, 253, 244, 0.84)",
+    },
+    "Research": {
+        "image": "https://images.unsplash.com/photo-1532094349884-543bc11b234d?auto=format&fit=crop&w=1800&q=82",
+        "accent": "#2563EB",
+        "accent_dark": "#1D4ED8",
+        "tint": "37, 99, 235",
+        "overlay": "rgba(239, 246, 255, 0.84)",
+    },
+    "Education": {
+        "image": "https://images.unsplash.com/photo-1523050854058-8df90110c9f1?auto=format&fit=crop&w=1800&q=82",
+        "accent": "#C2410C",
+        "accent_dark": "#9A3412",
+        "tint": "194, 65, 12",
+        "overlay": "rgba(255, 247, 237, 0.84)",
+    },
+    "Computer vision": {
+        "image": "https://images.unsplash.com/photo-1555949963-aa79dcee981c?auto=format&fit=crop&w=1800&q=82",
+        "accent": "#0891B2",
+        "accent_dark": "#0E7490",
+        "tint": "8, 145, 178",
+        "overlay": "rgba(236, 254, 255, 0.84)",
+    },
+    "Upload files": {
+        "image": "https://images.unsplash.com/photo-1551288049-bebda4e38f71?auto=format&fit=crop&w=1800&q=82",
+        "accent": "#2563EB",
+        "accent_dark": "#1E40AF",
+        "tint": "37, 99, 235",
+        "overlay": "rgba(239, 246, 255, 0.84)",
+    },
+    "MySQL": {
+        "image": "https://images.unsplash.com/photo-1544383835-bda2bc66a55d?auto=format&fit=crop&w=1800&q=82",
+        "accent": "#0369A1",
+        "accent_dark": "#075985",
+        "tint": "3, 105, 161",
+        "overlay": "rgba(240, 249, 255, 0.84)",
+    },
+}
+
+
+def apply_front_page_background(theme_name="default"):
+    theme = BACKGROUND_THEMES[theme_name]
+    image_url = theme["image"]
+    is_dark = get_active_theme_type() == "dark"
+    overlay = "rgba(15, 23, 42, 0.90)" if is_dark else theme["overlay"]
+    tint_overlay = "rgba(15, 23, 42, 0.90)" if is_dark else "rgba(var(--studio-tint), 0.86)"
+    card_background = (
+        "rgba(17, 24, 39, 0.92)"
+        if is_dark
+        else "rgba(255, 255, 255, 0.92)"
+    )
+    card_shadow = "rgba(0, 0, 0, 0.24)" if is_dark else "rgba(15, 23, 42, 0.08)"
+    st.html(f"""
+    <style>
+      :root {{
+        --studio-accent: {theme["accent"]};
+        --studio-accent-dark: {theme["accent_dark"]};
+        --studio-tint: {theme["tint"]};
+      }}
+
+      .stApp {{
+        background:
+          linear-gradient(135deg, {overlay}, {tint_overlay}),
+          url("{image_url}") center / cover fixed no-repeat;
+      }}
+
+      [data-testid="stHeader"] {{
+        background: transparent;
+      }}
+
+      [data-testid="stVerticalBlockBorderWrapper"],
+      [data-testid="stMetric"] {{
+        background: {card_background};
+        border-color: rgba(var(--studio-tint), 0.20);
+        box-shadow: 0 8px 24px {card_shadow};
+      }}
+
+      [data-testid="stMetric"]:hover,
+      [data-testid="stVerticalBlockBorderWrapper"]:hover {{
+        border-color: rgba(var(--studio-tint), 0.42);
+        box-shadow: 0 18px 42px rgba(var(--studio-tint), 0.14);
+      }}
+
+      .stButton > button[kind="primary"],
+      .stDownloadButton > button[kind="primary"] {{
+        background: var(--studio-accent);
+        border-color: var(--studio-accent);
+      }}
+
+      .stButton > button[kind="primary"]:hover,
+      .stDownloadButton > button[kind="primary"]:hover {{
+        background: var(--studio-accent-dark);
+        border-color: var(--studio-accent-dark);
+      }}
+    </style>
+    """)
+
+
+apply_front_page_background()
+st.title(":material/insights: AutoML & diagnostics studio")
+st.caption("Explore curated datasets from the app's managed data service.")
 
 if st.session_state["dataset_sessions"]:
     with st.sidebar:
@@ -1718,175 +2006,362 @@ if st.session_state["dataset_sessions"]:
         for dataset_name in dataset_names[-5:]:
             st.caption(dataset_name)
 
-with st.container(border=True):
-    mode = st.radio(
-        "Choose a data source",
-        ["Kaggle", "Upload files", "MySQL"],
-        horizontal=True,
+hero_left, hero_right = st.columns([3, 2], vertical_alignment="center")
+with hero_left:
+    st.markdown(
+        "### One workspace for the complete analysis workflow\n"
+        "Choose a curated dataset. Access to the private data service stays on the server."
     )
+with hero_right:
+    overview_1, overview_2 = st.columns(2)
+    with overview_1:
+        with st.container(border=True):
+            st.metric("Curated datasets", str(len(PREBUILT_DATASETS)))
+    with overview_2:
+        with st.container(border=True):
+            st.metric("Workflow", "End-to-end")
 
-predefined = {
-    "Credit Card Fraud Detection": "mlg-ulb/creditcardfraud",
-    "Multidomain Sentiment Analysis": "jeromeblanchet/multidomain-sentiment-analysis-dataset",
-    "Park Biodiversity Inventory": "nationalparkservice/park-biodiversity",
-    "IEEE Papers (Abstracts & Keywords)": "neloybarman018/ieee-papers-abstract-and-keywords",
-    "Academic Papers by Subject": "arplusman/papers-by-subject",
-    "Image Characteristics Dataset": "grassknoted/multidomain-image-characteristics-dataset",
-}
+st.subheader("Choose a prebuilt dataset")
+predefined = PREBUILT_DATASETS
 
-if mode == "Kaggle":
-    choice = st.selectbox("Select Domain Repository", list(predefined.keys()))
-    ds_key = predefined[choice]
+st.subheader("Private uploaded datasets")
+try:
+    auth_settings = st.secrets.get("auth", {})
+except FileNotFoundError:
+    auth_settings = {}
+streamlit_user = getattr(st, "user", None)
 
-    with st.spinner("Resolving Kaggle dataset cache..."):
-        path = try_kagglehub_download(ds_key)
-        if not path:
-            path = try_kaggle_api_download(ds_key)
-
-    if path:
-        run_autonomous_eda_and_models(choice, path)
-    else:
-        st.error("Automated repository resolution failed. Switch to local file upload.")
-
-elif mode == "Upload files":
-    uploaded = st.file_uploader(
-        "Upload CSV, Excel, Parquet, or ZIP Archive",
-        type=["zip", "csv", "xlsx", "parquet"],
-        accept_multiple_files=True,
-    )
-    if uploaded:
-        st.subheader("Upload preview")
-        try:
-            combined_df = read_uploaded_files(uploaded)
-        except Exception as exc:
-            combined_df = None
-            st.error(friendly_error("File import", exc))
-            st.info("Confirm the files are valid CSV, XLSX, or Parquet files, then retry.")
-        if combined_df is None:
-            st.error("No supported tabular data was found.")
-        else:
-            st.caption(f"Loaded {len(combined_df):,} rows and {combined_df.shape[1]} columns.")
-            st.dataframe(combined_df.head(20), hide_index=True)
-
-            if st.button("Run analysis", type="primary"):
-                tmpdir = tempfile.mkdtemp()
-                combined_path = os.path.join(tmpdir, "combined_upload.csv")
-                combined_df.to_csv(combined_path, index=False)
-                names = " + ".join(os.path.splitext(up.name)[0] for up in uploaded)
-                st.session_state.setdefault("experiment_history", []).append({
-                    "dataset": names,
-                    "rows": len(combined_df),
-                    "columns": combined_df.shape[1],
-                })
-                run_autonomous_eda_and_models(names, tmpdir)
+if not auth_settings:
+    st.info("Private uploads require an OpenID Connect provider configured in Streamlit secrets.")
+elif not getattr(streamlit_user, "is_logged_in", False):
+    if st.button("Sign in to manage private datasets", icon=":material/login:"):
+        st.login()
 else:
-    st.subheader("Browse MySQL databases")
     try:
-        mysql_config = get_mysql_config()
-    except ValueError as exc:
-        st.error(friendly_error("MySQL configuration", exc))
-        st.info("Set `DB_HOST`, `DB_USER`, and `DB_PASSWORD` in `.env`. `DB_NAME` is optional.")
+        owner_id = get_authenticated_owner_id(streamlit_user)
+        mysql_config = get_private_mysql_config()
+        upload_mysql_config = get_private_upload_mysql_config()
+        saved_uploads = list_uploaded_datasets(mysql_config, owner_id)
+    except (ImportError, MySQLStorageError, ValueError):
+        logger.exception("Could not load the signed-in user's uploaded datasets")
+        st.error("Private datasets are temporarily unavailable. Please contact the administrator.")
     else:
-        config_signature = (
-            mysql_config["host"],
-            mysql_config["user"],
-            mysql_config["port"],
-        )
-        if st.session_state.get("mysql_config_signature") != config_signature:
-            st.session_state["mysql_config_signature"] = config_signature
-            st.session_state["mysql_databases"] = []
-            st.session_state["mysql_tables"] = []
-            st.session_state["mysql_tables_loaded"] = False
-            st.session_state.pop("mysql_preview", None)
-            st.session_state.pop("mysql_connected_signature", None)
+        if st.button("Sign out", icon=":material/logout:"):
+            st.session_state.pop("selected_uploaded_dataset", None)
+            _discard_pending_upload()
+            st.logout()
 
-        st.caption(f"MySQL server: `{mysql_config['host']}:{mysql_config['port']}`")
-        if st.button("Connect and list databases", type="primary"):
-            try:
-                st.session_state["mysql_databases"] = list_mysql_databases(mysql_config)
-                st.session_state["mysql_connected_signature"] = config_signature
-                st.session_state["mysql_tables"] = []
-                st.session_state["mysql_tables_loaded"] = False
-                st.session_state.pop("mysql_preview", None)
-                if st.session_state["mysql_databases"]:
-                    st.success(
-                        f"Connected. Found {len(st.session_state['mysql_databases'])} accessible databases."
-                    )
-            except Exception as exc:
-                st.session_state["mysql_databases"] = []
-                st.session_state["mysql_tables"] = []
-                st.session_state["mysql_tables_loaded"] = False
-                st.session_state.pop("mysql_connected_signature", None)
-                st.session_state.pop("mysql_preview", None)
-                st.error(friendly_error("MySQL connection", exc))
+        _render_import_history()
 
-        mysql_databases = st.session_state.get("mysql_databases", [])
-        if mysql_databases:
-            selected_database = st.selectbox("Database", mysql_databases)
-            if st.session_state.get("mysql_tables_database") != selected_database:
-                st.session_state["mysql_tables_database"] = selected_database
-                st.session_state["mysql_tables"] = []
-                st.session_state["mysql_tables_loaded"] = False
-                st.session_state.pop("mysql_preview", None)
+        with st.expander("Upload a private dataset"):
+            with st.form("upload_private_dataset"):
+                upload_name = st.text_input("Dataset name", max_chars=255)
+                uploaded_file = st.file_uploader(
+                    "CSV, Excel, or Parquet file",
+                    type=["csv", "xlsx", "parquet"],
+                )
+                preview_submitted = st.form_submit_button(
+                    "Validate and preview",
+                    type="primary",
+                )
 
-            if st.button("List tables"):
-                st.session_state.pop("mysql_preview", None)
-                try:
-                    database_config = {**mysql_config, "database": selected_database}
-                    st.session_state["mysql_tables"] = list_mysql_tables(database_config)
-                    st.session_state["mysql_tables_loaded"] = True
-                except Exception as exc:
-                    st.session_state["mysql_tables"] = []
-                    st.session_state["mysql_tables_loaded"] = False
-                    st.session_state.pop("mysql_preview", None)
-                    st.error(friendly_error("MySQL table listing", exc))
-
-            mysql_tables = st.session_state.get("mysql_tables", [])
-            if mysql_tables:
-                selected_table = st.selectbox("Table", mysql_tables)
-                if st.button("Load table preview"):
+            if preview_submitted:
+                if uploaded_file is None:
+                    st.error("Choose a CSV, XLSX, or Parquet file.")
+                elif not upload_name.strip():
+                    st.error("Enter a dataset name before previewing.")
+                else:
+                    _discard_pending_upload()
+                    staged_path = None
                     try:
-                        database_config = {
-                            **mysql_config,
-                            "database": selected_database,
-                        }
-                        table_df = load_mysql_table(database_config, selected_table)
-                        st.session_state["mysql_preview"] = {
-                            "database": selected_database,
-                            "table": selected_table,
-                            "data": table_df,
-                        }
-                    except Exception as exc:
-                        st.session_state.pop("mysql_preview", None)
-                        st.error(friendly_error("MySQL table load", exc))
-
-                preview = st.session_state.get("mysql_preview")
-                if (
-                    preview
-                    and preview["database"] == selected_database
-                    and preview["table"] == selected_table
-                ):
-                    table_df = preview["data"]
-                    st.caption(
-                        f"Loaded {len(table_df):,} rows and {table_df.shape[1]} columns."
-                    )
-                    st.dataframe(table_df.head(20), hide_index=True)
-                    if st.button("Run analysis", type="primary"):
-                        temp_dir = tempfile.mkdtemp()
-                        table_path = os.path.join(temp_dir, "mysql_table.csv")
-                        table_df.to_csv(table_path, index=False)
-                        run_autonomous_eda_and_models(
-                            f"MySQL: {selected_database}.{selected_table}",
-                            temp_dir,
+                        staged_path, file_hash, file_size = _stage_uploaded_file(
+                            uploaded_file
                         )
-            elif st.session_state.get("mysql_tables_loaded"):
-                st.info("No base tables are visible in this database.")
-            else:
-                st.info("Choose a database and select List tables to continue.")
-        elif st.session_state.get("mysql_connected_signature") == config_signature:
-            st.info(
-                "Connected, but no non-system databases are visible to this account. "
-                "Ask your MySQL administrator to grant access to the databases you need."
+                        profile = profile_dataset_file(staged_path)
+                    except DatasetValidationError as exc:
+                        if staged_path is not None:
+                            staged_path.unlink(missing_ok=True)
+                        st.error(str(exc))
+                        if exc.reject_details:
+                            st.dataframe(
+                                pd.DataFrame(exc.reject_details),
+                                hide_index=True,
+                            )
+                    except (ImportError, ValueError, OSError):
+                        if staged_path is not None:
+                            staged_path.unlink(missing_ok=True)
+                        logger.exception("Could not validate uploaded dataset")
+                        st.error("The selected file could not be validated.")
+                    else:
+                        st.session_state["pending_dataset_upload"] = {
+                            "path": str(staged_path),
+                            "file_hash": file_hash,
+                            "file_name": uploaded_file.name,
+                            "file_size": file_size,
+                            "dataset_name": upload_name.strip(),
+                            "columns": profile.columns,
+                            "mysql_types": profile.mysql_types,
+                            "rows": profile.rows,
+                            "sample": profile.sample,
+                        }
+
+            pending_upload = st.session_state.get("pending_dataset_upload")
+            if pending_upload:
+                file_matches = False
+                if uploaded_file is not None:
+                    file_matches = (
+                        uploaded_file.name == pending_upload["file_name"]
+                        and uploaded_file.size == pending_upload["file_size"]
+                        and _hash_uploaded_file(uploaded_file)
+                        == pending_upload["file_hash"]
+                    )
+                if not file_matches:
+                    _discard_pending_upload()
+                    st.warning("The selected file changed; validate it again before importing.")
+                else:
+                    st.caption(
+                        f"Validated {pending_upload['file_name']}: "
+                        f"{pending_upload['rows']:,} rows, "
+                        f"{len(pending_upload['columns'])} columns, "
+                        f"{pending_upload['file_size'] / (1024 * 1024):.1f} MB."
+                    )
+                    st.dataframe(pending_upload["sample"], hide_index=True)
+                    if st.button("Import validated dataset", type="primary"):
+                        profile = DatasetProfile(
+                            columns=pending_upload["columns"],
+                            mysql_types=pending_upload["mysql_types"],
+                            rows=pending_upload["rows"],
+                            sample=pending_upload["sample"],
+                            reject_count=0,
+                            reject_details=[],
+                        )
+                        try:
+                            store_uploaded_dataset_file(
+                                mysql_config,
+                                upload_mysql_config,
+                                owner_id,
+                                pending_upload["dataset_name"],
+                                pending_upload["file_name"],
+                                mimetypes.guess_type(pending_upload["file_name"])[0]
+                                or "application/octet-stream",
+                                Path(pending_upload["path"]),
+                                profile,
+                                get_import_notification_settings(),
+                            )
+                        except (ImportError, MySQLStorageError, ValueError, OSError):
+                            logger.exception("Could not import uploaded dataset into MySQL")
+                            st.error(
+                                "The dataset could not be saved. Please contact the administrator."
+                            )
+                        else:
+                            _discard_pending_upload()
+                            st.session_state["upload_saved_notice"] = (
+                                "Private dataset stored in MySQL. The full table remains "
+                                "available; loading it for analysis is a separate step."
+                            )
+                            st.rerun()
+                    if st.button("Discard preview"):
+                        _discard_pending_upload()
+                        st.rerun()
+
+        if st.session_state.pop("upload_saved_notice", None):
+            st.success(
+                "Private dataset stored in MySQL. The full table remains available; "
+                "loading it for analysis is a separate step."
             )
+        if saved_uploads:
+            upload_by_id = {item["id"]: item for item in saved_uploads}
+            selected_upload_id = st.selectbox(
+                "Saved private datasets",
+                options=list(upload_by_id),
+                format_func=lambda dataset_id: (
+                    f"{upload_by_id[dataset_id]['dataset_name']} "
+                    f"({upload_by_id[dataset_id]['file_name']})"
+                ),
+            )
+            load_full_upload = st.checkbox(
+                "Load all rows into memory for analysis",
+                value=False,
+                key=f"load_full_upload_{selected_upload_id}",
+                help=(
+                    "By default, the app loads at most the first 100,000 rows. "
+                    "The complete dataset remains stored in MySQL."
+                ),
+            )
+            if st.button("Load private dataset"):
+                try:
+                    stored_upload = load_uploaded_dataset(
+                        mysql_config,
+                        owner_id,
+                        selected_upload_id,
+                    )
+                    if stored_upload is None:
+                        raise ValueError("The selected private dataset was not found.")
+                    if not stored_upload["table_name"]:
+                        raise ValueError(
+                            "This upload has not been converted to a queryable table. "
+                            "Run the trusted seeder to migrate existing uploads."
+                        )
+                    if stored_upload["database_name"] != upload_mysql_config["database"]:
+                        raise ValueError(
+                            "The uploaded dataset is mapped to an unexpected database."
+                        )
+                    uploaded_dataframe = load_prebuilt_dataset(
+                        upload_mysql_config,
+                        stored_upload["table_name"],
+                        limit=None if load_full_upload else 100_000,
+                    )
+                except (
+                    ImportError,
+                    MySQLStorageError,
+                    ValueError,
+                ):
+                    logger.exception("Could not load selected private dataset from MySQL")
+                    st.error("The selected dataset could not be loaded.")
+                else:
+                    st.session_state.pop("selected_prebuilt_dataset", None)
+                    st.session_state["selected_uploaded_dataset"] = {
+                        "id": selected_upload_id,
+                        "name": stored_upload["dataset_name"],
+                        "owner_id": owner_id,
+                        "data": uploaded_dataframe,
+                        "sampled": not load_full_upload,
+                    }
+
+cards = st.columns(3)
+for index, (domain, dataset) in enumerate(predefined.items()):
+    with cards[index % 3]:
+        with st.container(border=True):
+            st.markdown(f":material/{dataset['icon']}: **{domain}**")
+            st.markdown(dataset["name"])
+            st.caption(dataset["description"])
+
+choice = st.selectbox(
+    "Prebuilt dataset",
+    [item["name"] for item in predefined.values()],
+)
+selected_domain = next(
+    domain
+    for domain, dataset in predefined.items()
+    if dataset["name"] == choice
+)
+apply_front_page_background(selected_domain)
+selected_dataset = predefined[selected_domain]
+curated_mysql_config = None
+try:
+    curated_mysql_config = get_private_mysql_config()
+    registered_files = list_prebuilt_dataset_tables(
+        curated_mysql_config,
+        selected_domain,
+    )
+except (ImportError, MySQLStorageError, ValueError):
+    registered_files = []
+if registered_files:
+    files_by_table = {
+        item["table_name"]: item
+        for item in registered_files
+    }
+    selected_table_name = st.selectbox(
+        "Dataset file",
+        list(files_by_table),
+        format_func=lambda table_name: (
+            f"{files_by_table[table_name]['source_file']} "
+            f"({files_by_table[table_name]['rows_count']:,} rows)"
+        ),
+    )
+    selected_file_info = files_by_table[selected_table_name]
+else:
+    selected_file_info = {
+        "table_name": selected_dataset["table"],
+        "source_file": selected_dataset["name"],
+        "rows_count": 0,
+    }
+    st.caption("No per-file import registry is available yet; using the dataset's default table.")
+selected_table_name = selected_file_info["table_name"]
+load_full_curated = False
+if selected_file_info["rows_count"] > 100_000 or not registered_files:
+    load_full_curated = st.checkbox(
+        "Load all rows into memory for analysis",
+        value=False,
+        help=(
+            "By default, the app loads at most the first 100,000 rows. "
+            "The complete dataset remains stored in MySQL."
+        ),
+    )
+
+loaded_dataset = st.session_state.get("selected_prebuilt_dataset")
+if loaded_dataset and (
+    loaded_dataset["domain"] != selected_domain
+    or loaded_dataset.get("table_name") != selected_table_name
+):
+    st.session_state.pop("selected_prebuilt_dataset", None)
+
+if st.button("Load dataset", type="primary"):
+    st.session_state.pop("selected_uploaded_dataset", None)
+    st.session_state.pop("selected_prebuilt_dataset", None)
+    try:
+        if curated_mysql_config is None:
+            curated_mysql_config = get_private_mysql_config()
+        dataframe = load_prebuilt_dataset(
+            curated_mysql_config,
+            selected_table_name,
+            limit=None if load_full_curated else 100_000,
+        )
+    except ValueError:
+        logger.exception("Private dataset configuration is incomplete")
+        st.error(
+            "Prebuilt datasets are temporarily unavailable. "
+            "Please contact the administrator."
+        )
+    except (ImportError, RuntimeError):
+        logger.exception(
+            "Could not load prebuilt dataset %s",
+            selected_dataset["table"],
+        )
+        st.error(
+            "This dataset is temporarily unavailable. "
+            "Please contact the administrator."
+        )
+    else:
+        st.session_state["selected_prebuilt_dataset"] = {
+            "domain": selected_domain,
+            "name": f"{selected_dataset['name']} — {selected_file_info['source_file']}",
+            "table_name": selected_table_name,
+            "data": dataframe,
+            "sampled": not load_full_curated,
+        }
+
+loaded_upload = st.session_state.get("selected_uploaded_dataset")
+active_owner_id = None
+if getattr(streamlit_user, "is_logged_in", False):
+    try:
+        active_owner_id = get_authenticated_owner_id(streamlit_user)
+    except ValueError:
+        logger.exception("The signed-in user has no stable OIDC identity")
+
+if loaded_upload and loaded_upload["owner_id"] == active_owner_id:
+    if loaded_upload.get("sampled"):
+        st.info(
+            "Analysis is using at most the first 100,000 rows; "
+            "the full dataset remains in MySQL."
+        )
+    run_autonomous_eda_and_models(
+        loaded_upload["name"],
+        dataframe=loaded_upload["data"],
+    )
+else:
+    st.session_state.pop("selected_uploaded_dataset", None)
+    loaded_dataset = st.session_state.get("selected_prebuilt_dataset")
+    if loaded_dataset and loaded_dataset["domain"] == selected_domain:
+        if loaded_dataset["data"].empty:
+            st.warning("The selected dataset contains no rows.")
         else:
-            st.info("Connect to MySQL to list databases visible to this account.")
+            if loaded_dataset.get("sampled"):
+                st.info(
+                    "Analysis is using at most the first 100,000 rows; "
+                    "the full dataset remains in MySQL."
+                )
+            run_autonomous_eda_and_models(
+                loaded_dataset["name"],
+                dataframe=loaded_dataset["data"],
+            )

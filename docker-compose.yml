@@ -9,9 +9,17 @@ services:
       DB_PASSWORD: ${DB_PASSWORD:-}
       DB_NAME: ${DB_NAME:-}
       DB_PORT: ${DB_PORT:-3306}
-      EXPERIMENT_DB_PATH: /app/data/experiments.db
-    volumes:
-      - experiment_data:/app/data
+      IMPORT_ADMIN_EMAILS: ${IMPORT_ADMIN_EMAILS:-}
+      IMPORT_ALERT_WEBHOOK_URL: ${IMPORT_ALERT_WEBHOOK_URL:-}
+      IMPORT_SMTP_HOST: ${IMPORT_SMTP_HOST:-}
+      IMPORT_SMTP_PORT: ${IMPORT_SMTP_PORT:-587}
+      IMPORT_SMTP_USER: ${IMPORT_SMTP_USER:-}
+      IMPORT_SMTP_PASSWORD: ${IMPORT_SMTP_PASSWORD:-}
+      IMPORT_SMTP_FROM: ${IMPORT_SMTP_FROM:-}
+      IMPORT_ALERT_EMAILS: ${IMPORT_ALERT_EMAILS:-}
+      UPLOAD_DB_NAME: ${UPLOAD_DB_NAME:-}
+      UPLOAD_DB_USER: ${UPLOAD_DB_USER:-}
+      UPLOAD_DB_PASSWORD: ${UPLOAD_DB_PASSWORD:-}
     restart: unless-stopped
     healthcheck:
       test:
@@ -25,6 +33,3 @@ services:
       timeout: 5s
       retries: 3
       start_period: 20s
-
-volumes:
-  experiment_data:

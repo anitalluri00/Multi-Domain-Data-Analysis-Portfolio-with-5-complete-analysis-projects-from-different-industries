@@ -39,14 +39,17 @@ tables. An operator imports the curated data from a trusted backend environment:
 2. Run `python seed_prebuilt_mysql.py --dry-run` to validate all supported
    files and review schemas/key candidates. Then run
    `python seed_prebuilt_mysql.py` after configuring any stable key columns in
-   the registry. Each CSV, XLSX, or Parquet file is imported to its own table.
+   the registry. Re-run the seeder when upgrading to create new application
+   metadata tables such as `analysis_model_monitoring`. Each CSV, XLSX, or
+   Parquet file is imported to its own table.
    The importer streams in chunks and caps each file at 500 MB and 5 million
    rows. It also migrates legacy uploaded CSV blobs into `UPLOAD_DB_NAME`.
 3. Configure the app with `DB_HOST`, `DB_NAME`, `DB_PORT`, `DB_USER`, and
    `DB_PASSWORD`. Grant the app account `SELECT` on the configured prebuilt tables;
    `SELECT`, `INSERT`, and `UPDATE` on `analysis_dataset_imports` and
    `analysis_prebuilt_dataset_tables`; `SELECT`, `INSERT`, and `UPDATE` on `analysis_experiments`,
-   `analysis_model_registry`, and `analysis_model_version_counters`; and
+   `analysis_model_registry`, and `analysis_model_version_counters`; `SELECT`
+   and `INSERT` on `analysis_model_monitoring`; and
    `SELECT` and `INSERT` on `analysis_uploaded_datasets` and
    `analysis_uploaded_dataset_tables`. Do not grant this account DDL access to
    `DB_NAME`.

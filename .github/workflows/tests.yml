@@ -15,3 +15,30 @@ jobs:
           cache: pip
       - run: pip install -r requirements.txt
       - run: pytest -q tests
+      - run: |
+          python -m py_compile \
+            multi_domain_analysis_app.py \
+            analysis_workflow.py \
+            statistical_inference.py \
+            timeseries_utils.py \
+            causal_analysis.py \
+            model_monitoring.py \
+            reporting_utils.py \
+            app_pages/advanced_workflows.py \
+            app_pages/import_history.py \
+            app_pages/model_analysis.py \
+            app_pages/unsupervised_learning.py \
+            data_loader.py \
+            dataset_io.py \
+            mysql_data.py \
+            prebuilt_datasets.py \
+            seed_prebuilt_mysql.py \
+            scheduled_dataset_import.py \
+            import_notifications.py \
+            unsupervised_utils.py \
+            data_quality_utils.py \
+            advanced_modeling_utils.py \
+            explainability_utils.py \
+            mlops_utils.py \
+            model_utils.py \
+            usability_utils.py

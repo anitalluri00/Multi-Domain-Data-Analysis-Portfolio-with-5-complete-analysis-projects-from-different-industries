@@ -1373,6 +1373,20 @@ def initialize_mysql_application_tables(config: Mapping[str, object]) -> None:
         ) ENGINE=InnoDB DEFAULT CHARACTER SET=utf8mb4
         """,
         """
+        CREATE TABLE IF NOT EXISTS analysis_model_monitoring (
+            id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            created_at DATETIME(6) NOT NULL,
+            owner_id VARCHAR(191) NOT NULL,
+            dataset_name VARCHAR(255) NOT NULL,
+            model_name VARCHAR(255) NULL,
+            reference_rows BIGINT NOT NULL,
+            current_rows BIGINT NOT NULL,
+            drift_json LONGTEXT NOT NULL,
+            performance_json LONGTEXT NULL,
+            INDEX idx_analysis_monitoring_owner_created (owner_id, created_at)
+        ) ENGINE=InnoDB DEFAULT CHARACTER SET=utf8mb4
+        """,
+        """
         CREATE TABLE IF NOT EXISTS analysis_dataset_import_keys (
             table_name VARCHAR(64) NOT NULL,
             key_schema_hash BINARY(32) NOT NULL,
@@ -1789,6 +1803,100 @@ def list_mysql_experiments(config: Mapping[str, object]) -> list[dict]:
         except Exception as exc:
             if exc.__class__.__module__.startswith("mysql.connector"):
                 raise MySQLStorageError("Could not read experiment history from MySQL.") from exc
+            raise
+        finally:
+            cursor.close()
+    finally:
+        connection.close()
+
+
+def save_mysql_monitoring_run(
+    config: Mapping[str, object],
+    record: Mapping[str, object],
+) -> int:
+    required = (
+        "owner_id",
+        "dataset_name",
+        "reference_rows",
+        "current_rows",
+        "drift_json",
+    )
+    if any(key not in record for key in required):
+        raise ValueError("Monitoring record is missing required fields.")
+    if not record["owner_id"] or not record["dataset_name"]:
+        raise ValueError("Monitoring records require an owner and dataset name.")
+    if int(record["reference_rows"]) < 1 or int(record["current_rows"]) < 1:
+        raise ValueError("Monitoring row counts must be positive.")
+
+    connection = _connect(config)
+    try:
+        cursor = connection.cursor()
+        try:
+            cursor.execute(
+                """
+                INSERT INTO analysis_model_monitoring (
+                    created_at, owner_id, dataset_name, model_name,
+                    reference_rows, current_rows, drift_json, performance_json
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    datetime.now(timezone.utc).replace(tzinfo=None),
+                    record["owner_id"],
+                    record["dataset_name"],
+                    record.get("model_name"),
+                    int(record["reference_rows"]),
+                    int(record["current_rows"]),
+                    record["drift_json"],
+                    record.get("performance_json"),
+                ),
+            )
+            run_id = int(cursor.lastrowid)
+            connection.commit()
+            return run_id
+        except Exception as exc:
+            connection.rollback()
+            if exc.__class__.__module__.startswith("mysql.connector"):
+                raise MySQLStorageError("Could not save model monitoring history.") from exc
+            raise
+        finally:
+            cursor.close()
+    finally:
+        connection.close()
+
+
+def list_mysql_monitoring_runs(
+    config: Mapping[str, object],
+    owner_id: str,
+    dataset_name: str | None = None,
+    limit: int = 50,
+) -> list[dict]:
+    if not owner_id:
+        raise ValueError("Monitoring history requires an owner scope.")
+    if not 1 <= limit <= 500:
+        raise ValueError("Monitoring history limit must be between 1 and 500.")
+
+    connection = _connect(config)
+    try:
+        cursor = connection.cursor()
+        try:
+            query = """
+                SELECT id, created_at, dataset_name, model_name, reference_rows,
+                       current_rows, drift_json, performance_json
+                FROM analysis_model_monitoring
+                WHERE owner_id = %s
+            """
+            parameters: list[object] = [owner_id]
+            if dataset_name is not None:
+                query += " AND dataset_name = %s"
+                parameters.append(dataset_name)
+            query += " ORDER BY created_at DESC, id DESC LIMIT %s"
+            parameters.append(limit)
+            cursor.execute(query, tuple(parameters))
+            columns = [column[0] for column in cursor.description]
+            return [dict(zip(columns, row)) for row in cursor.fetchall()]
+        except Exception as exc:
+            if exc.__class__.__module__.startswith("mysql.connector"):
+                raise MySQLStorageError("Could not read model monitoring history.") from exc
             raise
         finally:
             cursor.close()

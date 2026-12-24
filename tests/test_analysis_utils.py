@@ -12,7 +12,7 @@ from model_utils import (
     build_reproducibility_package,
     calculate_readiness,
 )
-from multi_domain_analysis_app import (
+from analysis_workflow import (
     autonomous_target_detection,
     autonomous_type_inference,
     build_preprocessing_pipeline,

@@ -720,6 +720,7 @@ def test_initialize_mysql_application_tables_creates_separate_tables(monkeypatch
 
     statements = "\n".join(connection._cursor.statements)
     assert "analysis_experiments" in statements
+    assert "analysis_model_monitoring" in statements
     assert "analysis_model_registry" in statements
     assert "analysis_uploaded_datasets" in statements
     assert "analysis_uploaded_dataset_tables" in statements

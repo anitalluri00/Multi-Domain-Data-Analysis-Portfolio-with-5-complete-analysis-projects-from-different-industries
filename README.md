@@ -19,12 +19,54 @@ datasets are curated examples that the app reads from private MySQL storage.
 - Regression models: Linear Regression, Decision Tree, Random Forest, and
   Gradient Boosting; optional XGBoost and LightGBM
 - PCA for dimensionality reduction and exploratory analysis
+- K-means, DBSCAN, and agglomerative clustering with elbow, silhouette,
+  Davies–Bouldin, Calinski–Harabasz, and subsample-stability diagnostics
+- Mixed numeric/categorical preprocessing with configurable imputation and scaling
+- Isolation Forest and Local Outlier Factor anomaly scoring, source-row traceability,
+  and complete CSV downloads for cluster assignments and flagged records
+- Seasonal-naive forecasting with rolling-origin backtests and empirical intervals
+- Welch/Mann–Whitney group comparisons, bootstrap confidence intervals, effect sizes,
+  assumption diagnostics, and Holm/Benjamini-Hochberg corrections
+- Propensity-weighted binary treatment effects with overlap and balance diagnostics
+- Production-batch feature drift and optional prediction-quality monitoring with model/version labels and owner-scoped history
 - Permutation importance, SHAP, PDP, interaction, and fairness reports
 - Cross-validation and held-out test metrics, with calibration-set regression intervals
-- HTML, PDF, CSV, JSON, and reproducibility ZIP exports
+- HTML, PDF, CSV, JSON, and reproducibility ZIP exports with runtime and workflow metadata
 - MySQL-backed experiment history, model registry, and authenticated owner-scoped
   private CSV uploads
 - Docker, Docker Compose, Streamlit, and Azure Container Apps deployment
+
+## Data-science concept coverage
+
+| Area | Current coverage |
+|---|---|
+| Data preparation and EDA | Import validation, profiling, type inference, missing values, drift, and outliers |
+| Supervised learning | Classification, regression, cross-validation, and hyperparameter tuning |
+| Unsupervised learning | K-means, DBSCAN, agglomerative clustering, elbow/stability diagnostics, mixed-feature preprocessing, Isolation Forest, and Local Outlier Factor |
+| Dimensionality reduction | PCA and explained variance |
+| Statistical inference | Welch/Mann–Whitney comparisons, bootstrap intervals, effect sizes, and Holm/BH correction |
+| Causal analysis | Binary-treatment inverse-probability weighting, bootstrap intervals, overlap and balance diagnostics |
+| Time series | Seasonal-naive forecasts, rolling-origin backtests, empirical intervals, and MAE/RMSE/sMAPE |
+| Interpretation and operations | Explainability, fairness, feature drift, optional production metrics, experiment history, and model registry |
+| Reproducibility | HTML/ZIP exports with configuration and package versions; source rows are opt-in |
+
+## Code structure
+
+The Streamlit entry point handles configuration and dataset selection. The
+model-analysis workflow is in [app_pages/model_analysis.py](./app_pages/model_analysis.py);
+import history and additional workflow UIs are in
+[app_pages/import_history.py](./app_pages/import_history.py) and
+[app_pages/advanced_workflows.py](./app_pages/advanced_workflows.py). Reusable
+inference, forecasting, causal, monitoring, and report logic is in
+[analysis_workflow.py](./analysis_workflow.py),
+[statistical_inference.py](./statistical_inference.py),
+[timeseries_utils.py](./timeseries_utils.py),
+[causal_analysis.py](./causal_analysis.py),
+[model_monitoring.py](./model_monitoring.py), and
+[reporting_utils.py](./reporting_utils.py).
+The UI starts with dataset selection, then uses numbered steps for quality,
+exploration, dimensionality reduction, unsupervised and supervised modeling,
+prediction, explainability, and the model registry.
 
 ## Run locally
 
@@ -49,6 +91,7 @@ credentials may be needed for downloads; configure them only in the trusted
 backend environment or deployment secrets.
 
 The seeder creates application metadata tables, including `analysis_experiments`,
+`analysis_model_monitoring`,
 `analysis_dataset_imports`, snapshot state, per-file table mappings, and
 uploaded-dataset metadata. To add a curated dataset, register it in
 `PREBUILT_DATASETS` in [prebuilt_datasets.py](./prebuilt_datasets.py) with a
@@ -93,7 +136,8 @@ configured prebuilt tables and `analysis_prebuilt_dataset_tables`; grant
 `SELECT`/`INSERT`/`UPDATE` on `analysis_dataset_imports` and
 `SELECT`/`INSERT`/`UPDATE` on
 `analysis_experiments`, `analysis_model_registry`, and
-`analysis_model_version_counters`; and grant `SELECT`/`INSERT` on the
+`analysis_model_version_counters`; grant `SELECT`/`INSERT` on
+`analysis_model_monitoring`; and grant `SELECT`/`INSERT` on the
 uploaded-dataset metadata tables. Keep prebuilt-table creation and replacement
 privileges on the trusted seeder account.
 
@@ -120,6 +164,11 @@ New experiment history and registered models are stored in MySQL, so they
 persist across app restarts and can be shared by multiple app instances.
 Existing history in a previous local `experiments.db` is not automatically
 migrated.
+Monitoring history is also stored in MySQL and scoped to the signed-in user;
+anonymous users can compare batches for the current session but cannot persist
+their monitoring history. Source rows are never stored; only aggregate metrics
+and model/dataset identifiers are retained.
+The monitoring workflow accepts a current-batch CSV up to 50 MB and 100,000 rows.
 
 ## Test
 
@@ -127,10 +176,24 @@ migrated.
 pytest -q tests
 python -m py_compile \
   multi_domain_analysis_app.py \
+  analysis_workflow.py \
+  statistical_inference.py \
+  timeseries_utils.py \
+  causal_analysis.py \
+  model_monitoring.py \
+  reporting_utils.py \
+  app_pages/advanced_workflows.py \
+  app_pages/import_history.py \
+  app_pages/model_analysis.py \
+  app_pages/unsupervised_learning.py \
   data_loader.py \
+  dataset_io.py \
   mysql_data.py \
   prebuilt_datasets.py \
   seed_prebuilt_mysql.py \
+  scheduled_dataset_import.py \
+  import_notifications.py \
+  unsupervised_utils.py \
   data_quality_utils.py \
   advanced_modeling_utils.py \
   explainability_utils.py \
